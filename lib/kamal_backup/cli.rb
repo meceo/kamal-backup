@@ -130,7 +130,7 @@ module KamalBackup
 
     package_name 'kamal-backup'
     map %w[-v --version] => :version
-    stop_on_unknown_option! :run_restic
+    stop_on_unknown_option! :run_restic, :run_rclone
     class_option :config_file, aliases: '-c', type: :string, desc: 'Path to Kamal deploy config file'
     class_option :destination, aliases: '-d', type: :string, desc: 'Kamal destination to use'
     remove_command :tree
@@ -214,6 +214,15 @@ module KamalBackup
       config = Config.new(env: command_env)
       config.validate_restic
       exec(Restic.environment_for(config), 'restic', *args)
+    end
+
+    desc 'run-rclone ARGS...', 'Run rclone with the configured remotes', hide: true
+    def run_rclone(*args)
+      raise ConfigurationError, 'rclone arguments are required' if args.empty?
+
+      config = Config.new(env: command_env)
+      config.validate_copies
+      exec(Restic.environment_for(config), 'rclone', *args)
     end
 
     desc 'check', 'Run restic check and record the latest result'

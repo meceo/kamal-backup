@@ -1540,6 +1540,39 @@ class CLITest < Minitest::Test
     end
   end
 
+  def test_run_rclone_execs_with_configured_remotes
+    execs = []
+    KamalBackup::CLI.prepend(Module.new do
+      define_method(:exec) { |*args| execs << args }
+    end)
+
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, 'config'))
+      File.write(
+        File.join(dir, 'config', 'kamal-backup.yml'),
+        <<~YAML
+          app: test-app
+          rclone:
+            r2:
+              type: s3
+              access_key_id:
+                secret: R2_KEY
+        YAML
+      )
+
+      Dir.chdir(dir) do
+        capture_io do
+          KamalBackup::CLI.start(['run-rclone', '--', 'copy', 's3:b/production', 'r2:production'], env: { 'R2_KEY' => 'k' })
+        end
+      end
+
+      env, *argv = execs.fetch(0)
+      assert_equal ['rclone', 'copy', 's3:b/production', 'r2:production'], argv
+      assert_equal 's3', env.fetch('RCLONE_CONFIG_R2_TYPE')
+      assert_equal 'k', env.fetch('RCLONE_CONFIG_R2_ACCESS_KEY_ID')
+    end
+  end
+
   def test_remote_dump_leaves_no_output_file_when_backup_is_missing
     fake_bridge = Object.new
     fake_bridge.define_singleton_method(:accessory_name) { |**| 'backup' }

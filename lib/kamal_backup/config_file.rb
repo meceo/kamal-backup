@@ -18,7 +18,7 @@ module KamalBackup
   # to the same env keys the backup accessory receives, so process ENV always
   # wins over file config through a single merge in Config.
   class ConfigFile
-    TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state].freeze
+    TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state r2].freeze
     LEGACY_KEYS = %w[
       app_name
       database_adapter
@@ -88,6 +88,8 @@ module KamalBackup
         result.env.merge!(backup_env(raw_value))
       when 'state'
         result.env.merge!(state_env(raw_value))
+      when 'r2'
+        result.env.merge!(r2_env(raw_value))
       end
     end
 
@@ -300,6 +302,30 @@ module KamalBackup
       env = {}
       env['KAMAL_BACKUP_STATE_DIR'] = normalize_value(hash['path']) if hash.key?('path')
       env.compact
+    end
+
+    # Mirrors an R2 bucket into bucket/prefix on AWS S3 with `rclone sync`. The
+    # sync deletes objects missing from R2, so it must never target a whole bucket.
+    def r2_env(raw_value)
+      context = "#{@path} r2"
+      hash = require_mapping(raw_value, context)
+      destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
+      raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
+
+      {
+        'RCLONE_CONFIG_KAMALBACKUPR2_TYPE' => 's3',
+        'RCLONE_CONFIG_KAMALBACKUPR2_PROVIDER' => 'Cloudflare',
+        'RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT' => required_string(hash, 'endpoint', context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' => resolve_value(hash['access_key_id'], context: context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' => resolve_value(hash['secret_access_key'], context: context),
+        'RCLONE_CONFIG_KAMALBACKUPS3_TYPE' => 's3',
+        'RCLONE_CONFIG_KAMALBACKUPS3_PROVIDER' => 'AWS',
+        'RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH' => 'true',
+        'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
+        'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
+        'R2_SYNC_SOURCE' => "kamalbackupr2:#{required_string(hash, 'bucket', context)}",
+        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
+      }.compact
     end
 
     def resolve_value(raw_value, context:)

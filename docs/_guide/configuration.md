@@ -226,6 +226,33 @@ Restic starts and stops `rclone serve restic --stdio` itself—do not run a sepa
 [rclone backend documentation](https://restic.readthedocs.io/en/v0.18.1/030_preparing_a_new_repo.html#other-services-via-rclone)
 and the official [rclone backend announcement](https://restic.net/blog/2018-04-01/rclone-backend/).
 
+## Mirroring a Cloudflare R2 bucket to AWS S3
+
+Add an `r2` section to mirror an R2 bucket into a prefix of an AWS S3 bucket with `rclone sync` after each backup:
+
+```yaml
+r2:
+  endpoint: https://ACCOUNT_ID.r2.cloudflarestorage.com
+  bucket: production
+  access_key_id:
+    secret: R2_ACCESS_KEY_ID
+  secret_access_key:
+    secret: R2_SECRET_ACCESS_KEY
+  destination: my-backups/r2-production
+  region: eu-central-1
+```
+{: data-title="config/kamal-backup.yml"}
+
+Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. The sync runs after the
+restic backup is recorded, so a failed sync never loses that backup.
+
+`destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so never let
+the prefix contain the restic repository or another app's mirror. `kamal-backup` refuses a destination that contains
+an `s3:` restic repository or sits inside it, so keep the repository in its own folder, such as `my-backups/restic`
+next to `my-backups/r2-production`. Enable versioning on the S3 bucket to keep deleted
+or overwritten objects.
+
 ## SFTP repositories
 
 The accessory image includes an SSH client, so restic can use an SFTP repository:

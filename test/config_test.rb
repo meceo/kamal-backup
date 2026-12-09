@@ -682,4 +682,43 @@ class ConfigTest < Minitest::Test
 
     refute config.forget_after_backup?
   end
+
+  def test_r2_section_configures_the_rclone_sync
+    config = r2_config("destination: /my-backups//r2-production/\n")
+
+    assert_equal 'kamalbackupr2:production', config.value('R2_SYNC_SOURCE')
+    assert_equal 'kamalbackups3:my-backups/r2-production', config.value('R2_SYNC_DESTINATION')
+    assert_equal 'https://account.r2.cloudflarestorage.com', config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT')
+    assert_equal 'r2-secret', config.value('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY')
+    assert_equal 'eu-central-1', config.value('RCLONE_CONFIG_KAMALBACKUPS3_REGION')
+  end
+
+  def test_r2_section_refuses_a_whole_bucket_destination
+    %w[my-backups my-backups/ my-backups/..].each do |destination|
+      error = assert_raises(KamalBackup::ConfigurationError, destination) do
+        r2_config("destination: #{destination}\n")
+      end
+      assert_match(%r{destination must be bucket/prefix}, error.message)
+    end
+  end
+
+  private
+
+  def r2_config(destination_line)
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML + "  #{destination_line}")
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          access_key_id:
+            secret: R2_ACCESS_KEY_ID
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          region: eu-central-1
+      YAML
+      KamalBackup::Config.new(env: base_env('R2_ACCESS_KEY_ID' => 'r2-id', 'R2_SECRET_ACCESS_KEY' => 'r2-secret'),
+                              config_paths: [path], load_project_defaults: false)
+    end
+  end
 end

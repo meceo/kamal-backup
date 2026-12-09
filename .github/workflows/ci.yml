@@ -159,7 +159,7 @@ jobs:
           fi
 
           release_ref=false
-          if [ "$GITHUB_REF" = "refs/heads/${{ github.event.repository.default_branch }}" ]; then
+          if [ "$GITHUB_REPOSITORY" = "crmne/kamal-backup" ] && [ "$GITHUB_REF" = "refs/heads/${{ github.event.repository.default_branch }}" ]; then
             release_ref=true
           fi
 
@@ -215,7 +215,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/crmne/kamal-backup
+          images: ghcr.io/meceo/kamal-backup
           tags: |
             type=ref,event=branch
             type=ref,event=tag

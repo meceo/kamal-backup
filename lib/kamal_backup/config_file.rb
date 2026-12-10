@@ -18,6 +18,7 @@ module KamalBackup
   # to the same env keys the backup accessory receives, so process ENV always
   # wins over file config through a single merge in Config.
   class ConfigFile
+    R2_MODES = %w[sync copy].freeze
     TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state r2].freeze
     LEGACY_KEYS = %w[
       app_name
@@ -323,6 +324,9 @@ module KamalBackup
       destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
       raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
 
+      mode = normalize_value(hash.fetch('mode', 'sync'))
+      raise ConfigurationError, "#{context} mode must be sync or copy" unless R2_MODES.include?(mode)
+
       {
         'RCLONE_CONFIG_KAMALBACKUPR2_TYPE' => 's3',
         'RCLONE_CONFIG_KAMALBACKUPR2_PROVIDER' => 'Cloudflare',
@@ -335,7 +339,8 @@ module KamalBackup
         'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
         'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
         'R2_SYNC_SOURCE' => "kamalbackupr2:#{required_string(hash, 'bucket', context)}",
-        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
+        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}",
+        'R2_SYNC_MODE' => mode
       }.compact
     end
 

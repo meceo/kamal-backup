@@ -724,6 +724,14 @@ class ConfigTest < Minitest::Test
     assert_equal 'https://account.r2.cloudflarestorage.com', config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT')
     assert_equal 'r2-secret', config.value('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY')
     assert_equal 'eu-central-1', config.value('RCLONE_CONFIG_KAMALBACKUPS3_REGION')
+    assert_equal 'sync', config.value('R2_SYNC_MODE')
+  end
+
+  def test_r2_section_accepts_only_sync_or_copy_mode
+    assert_equal 'copy', r2_config("destination: my-backups/r2\n  mode: copy\n").value('R2_SYNC_MODE')
+
+    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mode: purge\n") }
+    assert_match(/mode must be sync or copy/, error.message)
   end
 
   def test_r2_section_refuses_a_whole_bucket_destination

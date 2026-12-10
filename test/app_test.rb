@@ -232,6 +232,18 @@ class AppTest < Minitest::Test
     end
   end
 
+  def test_backup_runs_rclone_copy_in_copy_mode
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', ->(spec) { calls << spec.argv })
+      app.config.env['R2_SYNC_MODE'] = 'copy'
+
+      app.backup
+
+      assert_equal [%w[rclone copy kamalbackupr2:production kamalbackups3:my-backups/r2]], calls
+    end
+  end
+
   def test_backup_refuses_an_r2_sync_that_overlaps_the_restic_repository
     {
       's3:https://s3.amazonaws.com/my-backups/app/restic' => 'kamalbackups3:my-backups/app',

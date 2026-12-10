@@ -601,8 +601,11 @@ module KamalBackup
     def sync_r2
       raise ConfigurationError, 'r2 destination overlaps the restic repository; use separate prefixes' if r2_destination_overlaps_restic?
 
+      mode = config.value('R2_SYNC_MODE') || 'sync'
+      raise ConfigurationError, 'R2_SYNC_MODE must be sync or copy' unless ConfigFile::R2_MODES.include?(mode)
+
       spec = CommandSpec.new(
-        argv: ['rclone', 'sync', config.value('R2_SYNC_SOURCE'), config.required_value('R2_SYNC_DESTINATION')],
+        argv: ['rclone', mode, config.value('R2_SYNC_SOURCE'), config.required_value('R2_SYNC_DESTINATION')],
         env: Restic.environment_for(config)
       )
       @rclone ? @rclone.call(spec) : Command.capture(spec, redactor: redactor)

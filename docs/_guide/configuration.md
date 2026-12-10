@@ -253,6 +253,9 @@ an `s3:` restic repository or sits inside it, so keep the repository in its own 
 next to `my-backups/r2-production`. Enable versioning on the S3 bucket to keep deleted
 or overwritten objects.
 
+Set `mode: copy` to run `rclone copy` instead. It never deletes from S3, so objects removed from R2 stay in the
+copy, and the prefix keeps growing. Both modes overwrite objects that changed in R2.
+
 ## SFTP repositories
 
 The accessory image includes an SSH client, so restic can use an SFTP repository:

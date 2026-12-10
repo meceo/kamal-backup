@@ -386,6 +386,39 @@ class ConfigTest < Minitest::Test
     end
   end
 
+  def test_loads_restic_s3_credentials_from_yaml
+    Dir.mktmpdir do |dir|
+      config_dir = File.join(dir, 'config')
+      FileUtils.mkdir_p(config_dir)
+      File.write(
+        File.join(config_dir, 'kamal-backup.yml'),
+        <<~YAML
+          app: s3-app
+          restic:
+            repository: s3:s3.amazonaws.com/my-backups/restic
+            password: restic-secret
+            s3:
+              access_key_id:
+                secret: KAMAL_BACKUP_AWS_ACCESS_KEY_ID
+              secret_access_key:
+                secret: KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY
+        YAML
+      )
+
+      config = KamalBackup::Config.new(
+        env: {
+          'KAMAL_BACKUP_AWS_ACCESS_KEY_ID' => 'aws-id',
+          'KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY' => 'aws-secret'
+        },
+        cwd: dir,
+        load_project_defaults: false
+      )
+
+      assert_equal 'aws-id', config.value('AWS_ACCESS_KEY_ID')
+      assert_equal 'aws-secret', config.value('AWS_SECRET_ACCESS_KEY')
+    end
+  end
+
   def test_legacy_yaml_keys_are_rejected
     Dir.mktmpdir do |dir|
       config_dir = File.join(dir, 'config')
@@ -681,5 +714,66 @@ class ConfigTest < Minitest::Test
     config = KamalBackup::Config.new(env: base_env('RESTIC_FORGET_AFTER_BACKUP' => 'false'))
 
     refute config.forget_after_backup?
+  end
+
+  def test_r2_section_configures_the_rclone_sync
+    config = r2_config("destination: /my-backups//r2-production/\n")
+
+    assert_equal 'kamalbackupr2:production', config.value('R2_SYNC_SOURCE')
+    assert_equal 'kamalbackups3:my-backups/r2-production', config.value('R2_SYNC_DESTINATION')
+    assert_equal 'https://account.r2.cloudflarestorage.com', config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT')
+    assert_equal 'r2-secret', config.value('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY')
+    assert_equal 'eu-central-1', config.value('RCLONE_CONFIG_KAMALBACKUPS3_REGION')
+    assert_equal 'sync', config.value('R2_SYNC_MODE')
+  end
+
+  def test_r2_and_restic_s3_sections_reject_unknown_keys
+    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mod: copy\n") }
+    assert_match(/r2 contains unknown key "mod"/, error.message)
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, "restic:\n  s3:\n    access_key: key\n")
+      error = assert_raises(KamalBackup::ConfigurationError) do
+        KamalBackup::Config.new(env: {}, config_paths: [path], load_project_defaults: false)
+      end
+      assert_match(/restic.s3 contains unknown key "access_key"/, error.message)
+    end
+  end
+
+  def test_r2_section_accepts_only_sync_or_copy_mode
+    assert_equal 'copy', r2_config("destination: my-backups/r2\n  mode: copy\n").value('R2_SYNC_MODE')
+
+    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mode: purge\n") }
+    assert_match(/mode must be sync or copy/, error.message)
+  end
+
+  def test_r2_section_refuses_a_whole_bucket_destination
+    %w[my-backups my-backups/ my-backups/..].each do |destination|
+      error = assert_raises(KamalBackup::ConfigurationError, destination) do
+        r2_config("destination: #{destination}\n")
+      end
+      assert_match(%r{destination must be bucket/prefix}, error.message)
+    end
+  end
+
+  private
+
+  def r2_config(destination_line)
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML + "  #{destination_line}")
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          access_key_id:
+            secret: R2_ACCESS_KEY_ID
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          region: eu-central-1
+      YAML
+      KamalBackup::Config.new(env: base_env('R2_ACCESS_KEY_ID' => 'r2-id', 'R2_SECRET_ACCESS_KEY' => 'r2-secret'),
+                              config_paths: [path], load_project_defaults: false)
+    end
   end
 end

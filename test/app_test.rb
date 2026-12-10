@@ -203,6 +203,77 @@ class AppTest < Minitest::Test
     end
   end
 
+  def test_backup_syncs_r2_after_recording_the_restic_backup
+    Dir.mktmpdir do |dir|
+      db = File.join(dir, 'app.sqlite3')
+      File.write(db, '')
+      FileUtils.mkdir_p(File.join(dir, 'storage'))
+      calls = []
+      app = KamalBackup::App.new(
+        env: base_env(
+          'SQLITE_DATABASE_PATH' => db,
+          'BACKUP_PATHS' => File.join(dir, 'storage'),
+          'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'),
+          'R2_SYNC_SOURCE' => 'kamalbackupr2:production',
+          'R2_SYNC_DESTINATION' => 'kamalbackups3:my-backups/r2'
+        ),
+        restic: FakeRestic.new,
+        database: FakeDatabase.new,
+        rclone: lambda do |spec|
+          calls << spec.argv
+          raise KamalBackup::CommandError.new('rclone failed', command: spec)
+        end
+      )
+
+      assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_equal [%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2]], calls
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_runs_rclone_copy_in_copy_mode
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', ->(spec) { calls << spec.argv })
+      app.config.env['R2_SYNC_MODE'] = 'copy'
+
+      app.backup
+
+      assert_equal [%w[rclone copy kamalbackupr2:production kamalbackups3:my-backups/r2]], calls
+    end
+  end
+
+  def test_backup_refuses_an_r2_sync_that_overlaps_the_restic_repository
+    {
+      's3:https://s3.amazonaws.com/my-backups/app/restic' => 'kamalbackups3:my-backups/app',
+      's3:s3.amazonaws.com/my-backups' => 'kamalbackups3:my-backups/data'
+    }.each do |repository, destination|
+      Dir.mktmpdir do |dir|
+        calls = []
+        app = r2_overlap_app(dir, repository, destination, ->(spec) { calls << spec })
+
+        error = assert_raises(KamalBackup::ConfigurationError, repository) { app.backup }
+
+        assert_match(/overlaps the restic repository/, error.message)
+        assert_empty calls
+        assert File.file?(app.config.last_backup_path)
+      end
+    end
+  end
+
+  def test_backup_syncs_r2_next_to_the_restic_repository
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2-production',
+                           ->(spec) { calls << spec })
+
+      app.backup
+
+      assert_equal 1, calls.size
+    end
+  end
+
   def test_backup_skips_when_last_backup_is_not_due
     Dir.mktmpdir do |dir|
       db = File.join(dir, 'app.sqlite3')
@@ -1522,5 +1593,23 @@ class AppTest < Minitest::Test
     ].map do |short_id, tags, time|
       { 'id' => "#{short_id}-full", 'short_id' => short_id, 'hostname' => 'demo-backup', 'tags' => tags, 'time' => time }
     end
+  end
+
+  def r2_overlap_app(dir, repository, destination, rclone)
+    db = File.join(dir, 'app.sqlite3')
+    File.write(db, '')
+    KamalBackup::App.new(
+      env: base_env(
+        'RESTIC_REPOSITORY' => repository,
+        'SQLITE_DATABASE_PATH' => db,
+        'BACKUP_PATHS' => dir,
+        'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'),
+        'R2_SYNC_SOURCE' => 'kamalbackupr2:production',
+        'R2_SYNC_DESTINATION' => destination
+      ),
+      restic: FakeRestic.new,
+      database: FakeDatabase.new,
+      rclone: rclone
+    )
   end
 end

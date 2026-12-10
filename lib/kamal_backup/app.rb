@@ -22,11 +22,12 @@ module KamalBackup
 
     attr_reader :config, :redactor
 
-    def initialize(env: ENV, config: nil, redactor: nil, restic: nil, database: nil)
+    def initialize(env: ENV, config: nil, redactor: nil, restic: nil, database: nil, rclone: nil)
       @config = config || Config.new(env: env)
       @redactor = redactor || Redactor.new(env: @config.env)
       @restic = restic
       @database = database
+      @rclone = rclone
     end
 
     def backup(force: false)
@@ -46,6 +47,8 @@ module KamalBackup
       backup_summary(started_at: started_at, finished_at: Time.now.utc).tap do |summary|
         validate_fresh_backup_summary!(summary, started_at: started_at)
         write_last_backup(summary)
+        # Last, so an R2 or S3 failure never keeps the restic backup from being recorded.
+        sync_r2 if config.value('R2_SYNC_SOURCE')
       end
     end
 
@@ -593,6 +596,31 @@ module KamalBackup
 
     def validate_local_machine_database_target(adapter)
       config.validate_local_database_restore_target(adapter.current_target_identifier)
+    end
+
+    def sync_r2
+      raise ConfigurationError, 'r2 destination overlaps the restic repository; use separate prefixes' if r2_destination_overlaps_restic?
+
+      mode = config.value('R2_SYNC_MODE') || 'sync'
+      raise ConfigurationError, 'R2_SYNC_MODE must be sync or copy' unless ConfigFile::R2_MODES.include?(mode)
+
+      spec = CommandSpec.new(
+        argv: ['rclone', mode, config.value('R2_SYNC_SOURCE'), config.required_value('R2_SYNC_DESTINATION')],
+        env: Restic.environment_for(config)
+      )
+      @rclone ? @rclone.call(spec) : Command.capture(spec, redactor: redactor)
+    end
+
+    # `rclone sync` deletes what is not in R2, so the destination and an S3
+    # restic repository (s3:s3.amazonaws.com/bucket/path) must not contain each other.
+    def r2_destination_overlaps_restic?
+      return false unless config.restic_repository.to_s.start_with?('s3:')
+
+      restic = config.restic_repository.delete_prefix('s3:').sub(%r{\A[a-z]+://}i, '')
+                     .split('/').reject(&:empty?).drop(1)
+      destination = config.value('R2_SYNC_DESTINATION').to_s.delete_prefix('kamalbackups3:').split('/')
+      size = [restic.size, destination.size].min
+      restic.first(size) == destination.first(size)
     end
 
     def restic

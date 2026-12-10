@@ -52,9 +52,11 @@ File backups are opt-in. `kamal-backup` snapshots files only when `paths` is exp
 - `restic.repository`: the restic repository location, such as S3-compatible storage, SFTP, rclone, a restic REST server, or a filesystem path.
 - `restic.password.secret`: the Kamal secret env var that contains the restic password.
 - `restic.rest.username` and `restic.rest.password`: optional restic REST server credentials. These become `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`.
+- `restic.s3.access_key_id` and `restic.s3.secret_access_key`: optional S3 credentials under any secret name. These become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which restic and the R2 mirror both use. An `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` already set in the accessory env takes precedence.
 - `restic.init_if_missing`: run `restic init` when the repository has not been initialized yet.
 - `backup.schedule`: how often the accessory runs backups. `1d` means once per day.
 - `backup.enabled`: whether the accessory takes scheduled backups. Defaults to `true`. Set it to `false` to bring an accessory up that can restore, list and check, but will never write a backup of its own. See [Migrating to a new host](/migrating-hosts/).
+- `r2`: optional mirror of a Cloudflare R2 bucket to AWS S3 after each backup. See [Mirroring a Cloudflare R2 bucket to AWS S3](#mirroring-a-cloudflare-r2-bucket-to-aws-s3).
 
 For MySQL, change the database settings:
 
@@ -178,7 +180,7 @@ prefix and supply its credentials as Kamal secrets:
 | --- | --- | --- |
 | Filesystem | `/path/to/repository` | Mount persistent storage at that path. |
 | REST server | `rest:https://…` | `RESTIC_REST_USERNAME`, `RESTIC_REST_PASSWORD` |
-| S3-compatible | `s3:https://…` or `s3:region:bucket` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| S3-compatible | `s3:https://…` or `s3:region:bucket` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, or other secret names through `restic.s3.access_key_id` and `restic.s3.secret_access_key` |
 | SFTP | `sftp:user@host:/path` | Dedicated SSH key and verified `known_hosts` |
 | Backblaze B2 | `b2:bucket:path` | `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY` |
 | Azure Blob Storage | `azure:container:/path` | The applicable `AZURE_*` variables |
@@ -225,6 +227,51 @@ using rclone's `RCLONE_CONFIG_<REMOTE>_TYPE` and backend-specific variables; `ka
 Restic starts and stops `rclone serve restic --stdio` itself—do not run a separate rclone daemon. See restic's
 [rclone backend documentation](https://restic.readthedocs.io/en/v0.18.1/030_preparing_a_new_repo.html#other-services-via-rclone)
 and the official [rclone backend announcement](https://restic.net/blog/2018-04-01/rclone-backend/).
+
+## Mirroring a Cloudflare R2 bucket to AWS S3
+
+Add an `r2` section to mirror an R2 bucket into a prefix of an AWS S3 bucket with `rclone sync` after each backup:
+
+```yaml
+r2:
+  endpoint: https://ACCOUNT_ID.r2.cloudflarestorage.com
+  bucket: production
+  access_key_id:
+    secret: R2_ACCESS_KEY_ID
+  secret_access_key:
+    secret: R2_SECRET_ACCESS_KEY
+  destination: my-backups/r2-production
+  region: eu-central-1
+```
+{: data-title="config/kamal-backup.yml"}
+
+Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. The sync runs after the
+restic backup is recorded, so a failed sync never loses that backup.
+
+To keep the AWS credentials under other secret names, map them in `restic.s3`:
+
+```yaml
+restic:
+  s3:
+    access_key_id:
+      secret: KAMAL_BACKUP_AWS_ACCESS_KEY_ID
+    secret_access_key:
+      secret: KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY
+```
+{: data-title="config/kamal-backup.yml"}
+
+Remove `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the accessory env when you do, because values set there
+take precedence over `restic.s3`.
+
+`destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so never let
+the prefix contain the restic repository or another app's mirror. `kamal-backup` refuses a destination that contains
+an `s3:` restic repository or sits inside it, so keep the repository in its own folder, such as `my-backups/restic`
+next to `my-backups/r2-production`. Enable versioning on the S3 bucket to keep deleted
+or overwritten objects.
+
+Set `mode: copy` to run `rclone copy` instead. It never deletes from S3, so objects removed from R2 stay in the
+copy, and the prefix keeps growing. Both modes overwrite objects that changed in R2.
 
 ## SFTP repositories
 

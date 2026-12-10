@@ -213,6 +213,7 @@ module KamalBackup
       env['RESTIC_REPOSITORY_FILE'] = normalize_value(hash['repository_file']) if hash.key?('repository_file')
       env.merge!(restic_password_env(hash['password'])) if hash.key?('password')
       env.merge!(restic_rest_env(hash['rest'])) if hash.key?('rest')
+      env.merge!(restic_s3_env(hash['s3'])) if hash.key?('s3')
 
       {
         'init_if_missing' => 'RESTIC_INIT_IF_MISSING',
@@ -253,6 +254,16 @@ module KamalBackup
       env['RESTIC_REST_USERNAME'] = resolve_value(username, context: "#{@path} restic.rest.username") if username
       env['RESTIC_REST_PASSWORD'] = resolve_value(hash['password'], context: "#{@path} restic.rest.password") if hash.key?('password')
       env.compact
+    end
+
+    # AWS credentials under any secret name; restic and the R2 sync both read AWS_*.
+    def restic_s3_env(raw_value)
+      context = "#{@path} restic.s3"
+      hash = require_mapping(raw_value, context)
+      {
+        'AWS_ACCESS_KEY_ID' => resolve_value(hash['access_key_id'], context: context),
+        'AWS_SECRET_ACCESS_KEY' => resolve_value(hash['secret_access_key'], context: context)
+      }.compact
     end
 
     def retention_env(raw_value)

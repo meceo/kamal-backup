@@ -178,7 +178,7 @@ prefix and supply its credentials as Kamal secrets:
 | --- | --- | --- |
 | Filesystem | `/path/to/repository` | Mount persistent storage at that path. |
 | REST server | `rest:https://…` | `RESTIC_REST_USERNAME`, `RESTIC_REST_PASSWORD` |
-| S3-compatible | `s3:https://…` or `s3:region:bucket` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| S3-compatible | `s3:https://…` or `s3:region:bucket` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, or other secret names through `restic.s3.access_key_id` and `restic.s3.secret_access_key` |
 | SFTP | `sftp:user@host:/path` | Dedicated SSH key and verified `known_hosts` |
 | Backblaze B2 | `b2:bucket:path` | `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY` |
 | Azure Blob Storage | `azure:container:/path` | The applicable `AZURE_*` variables |
@@ -244,7 +244,7 @@ r2:
 {: data-title="config/kamal-backup.yml"}
 
 Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. The sync runs after the
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the secrets named in `restic.s3`), and `region` is the S3 bucket's region. The sync runs after the
 restic backup is recorded, so a failed sync never loses that backup.
 
 `destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so never let

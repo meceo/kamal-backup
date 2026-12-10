@@ -386,6 +386,39 @@ class ConfigTest < Minitest::Test
     end
   end
 
+  def test_loads_restic_s3_credentials_from_yaml
+    Dir.mktmpdir do |dir|
+      config_dir = File.join(dir, 'config')
+      FileUtils.mkdir_p(config_dir)
+      File.write(
+        File.join(config_dir, 'kamal-backup.yml'),
+        <<~YAML
+          app: s3-app
+          restic:
+            repository: s3:s3.amazonaws.com/my-backups/restic
+            password: restic-secret
+            s3:
+              access_key_id:
+                secret: KAMAL_BACKUP_AWS_ACCESS_KEY_ID
+              secret_access_key:
+                secret: KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY
+        YAML
+      )
+
+      config = KamalBackup::Config.new(
+        env: {
+          'KAMAL_BACKUP_AWS_ACCESS_KEY_ID' => 'aws-id',
+          'KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY' => 'aws-secret'
+        },
+        cwd: dir,
+        load_project_defaults: false
+      )
+
+      assert_equal 'aws-id', config.value('AWS_ACCESS_KEY_ID')
+      assert_equal 'aws-secret', config.value('AWS_SECRET_ACCESS_KEY')
+    end
+  end
+
   def test_legacy_yaml_keys_are_rejected
     Dir.mktmpdir do |dir|
       config_dir = File.join(dir, 'config')

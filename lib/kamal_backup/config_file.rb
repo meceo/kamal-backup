@@ -261,6 +261,7 @@ module KamalBackup
     def restic_s3_env(raw_value)
       context = "#{@path} restic.s3"
       hash = require_mapping(raw_value, context)
+      reject_unknown_keys!(hash, %w[access_key_id secret_access_key], context)
       {
         'AWS_ACCESS_KEY_ID' => resolve_value(hash['access_key_id'], context: context),
         'AWS_SECRET_ACCESS_KEY' => resolve_value(hash['secret_access_key'], context: context)
@@ -321,6 +322,7 @@ module KamalBackup
     def r2_env(raw_value)
       context = "#{@path} r2"
       hash = require_mapping(raw_value, context)
+      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region mode], context)
       destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
       raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
 
@@ -342,6 +344,11 @@ module KamalBackup
         'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}",
         'R2_SYNC_MODE' => mode
       }.compact
+    end
+
+    def reject_unknown_keys!(hash, known, context)
+      unknown = hash.keys - known
+      raise ConfigurationError, "#{context} contains unknown key #{unknown.first.inspect}; expected #{known.join(', ')}" unless unknown.empty?
     end
 
     def resolve_value(raw_value, context:)

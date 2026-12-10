@@ -52,9 +52,11 @@ File backups are opt-in. `kamal-backup` snapshots files only when `paths` is exp
 - `restic.repository`: the restic repository location, such as S3-compatible storage, SFTP, rclone, a restic REST server, or a filesystem path.
 - `restic.password.secret`: the Kamal secret env var that contains the restic password.
 - `restic.rest.username` and `restic.rest.password`: optional restic REST server credentials. These become `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`.
+- `restic.s3.access_key_id` and `restic.s3.secret_access_key`: optional S3 credentials under any secret name. These become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which restic and the R2 mirror both use. An `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` already set in the accessory env takes precedence.
 - `restic.init_if_missing`: run `restic init` when the repository has not been initialized yet.
 - `backup.schedule`: how often the accessory runs backups. `1d` means once per day.
 - `backup.enabled`: whether the accessory takes scheduled backups. Defaults to `true`. Set it to `false` to bring an accessory up that can restore, list and check, but will never write a backup of its own. See [Migrating to a new host](/migrating-hosts/).
+- `r2`: optional mirror of a Cloudflare R2 bucket to AWS S3 after each backup. See [Mirroring a Cloudflare R2 bucket to AWS S3](#mirroring-a-cloudflare-r2-bucket-to-aws-s3).
 
 For MySQL, change the database settings:
 
@@ -244,8 +246,23 @@ r2:
 {: data-title="config/kamal-backup.yml"}
 
 Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the secrets named in `restic.s3`), and `region` is the S3 bucket's region. The sync runs after the
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. The sync runs after the
 restic backup is recorded, so a failed sync never loses that backup.
+
+To keep the AWS credentials under other secret names, map them in `restic.s3`:
+
+```yaml
+restic:
+  s3:
+    access_key_id:
+      secret: KAMAL_BACKUP_AWS_ACCESS_KEY_ID
+    secret_access_key:
+      secret: KAMAL_BACKUP_AWS_SECRET_ACCESS_KEY
+```
+{: data-title="config/kamal-backup.yml"}
+
+Remove `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the accessory env when you do, because values set there
+take precedence over `restic.s3`.
 
 `destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so never let
 the prefix contain the restic repository or another app's mirror. `kamal-backup` refuses a destination that contains

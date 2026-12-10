@@ -727,6 +727,20 @@ class ConfigTest < Minitest::Test
     assert_equal 'sync', config.value('R2_SYNC_MODE')
   end
 
+  def test_r2_and_restic_s3_sections_reject_unknown_keys
+    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mod: copy\n") }
+    assert_match(/r2 contains unknown key "mod"/, error.message)
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, "restic:\n  s3:\n    access_key: key\n")
+      error = assert_raises(KamalBackup::ConfigurationError) do
+        KamalBackup::Config.new(env: {}, config_paths: [path], load_project_defaults: false)
+      end
+      assert_match(/restic.s3 contains unknown key "access_key"/, error.message)
+    end
+  end
+
   def test_r2_section_accepts_only_sync_or_copy_mode
     assert_equal 'copy', r2_config("destination: my-backups/r2\n  mode: copy\n").value('R2_SYNC_MODE')
 

@@ -32,7 +32,7 @@ module KamalBackup
 
     def backup(force: false)
       started_at = Time.now.utc
-      config.validate_backup
+      config.validate_backup(require_secrets: config.backup_enabled? || force)
       return disabled_backup_result(started_at) unless config.backup_enabled? || force
       return skipped_backup_result(started_at) unless force || backup_due?(started_at)
 
@@ -47,13 +47,14 @@ module KamalBackup
       backup_summary(started_at: started_at, finished_at: Time.now.utc).tap do |summary|
         validate_fresh_backup_summary!(summary, started_at: started_at)
         write_last_backup(summary)
-        # Last, so an R2 or S3 failure never keeps the restic backup from being recorded.
+        # After recording, so a failed mirror never loses the backup.
         sync_r2 if config.value('R2_SYNC_SOURCE')
       end
     end
 
     def validate(check_files: true)
-      config.validate_backup(check_files: check_files)
+      config.validate_backup(check_files: check_files, require_secrets: config.backup_enabled?)
+      validate_r2_sync if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
       true
     end
 
@@ -197,7 +198,7 @@ module KamalBackup
     end
 
     def prune
-      config.validate_backup(check_files: false)
+      config.validate_backup(check_files: false, require_secrets: false)
       restic.prune
     end
 
@@ -207,7 +208,7 @@ module KamalBackup
     end
 
     def schedule
-      config.validate_backup
+      config.validate_backup(require_secrets: config.backup_enabled?)
       Scheduler.new(config) { backup(force: true) }.run
     end
 
@@ -599,28 +600,125 @@ module KamalBackup
     end
 
     def sync_r2
-      raise ConfigurationError, 'r2 destination overlaps the restic repository; use separate prefixes' if r2_destination_overlaps_restic?
+      # Capped at half the schedule so a long sync never delays the next backup.
+      # --update --use-server-modtime: compare listed times, no HEAD per object.
+      limit = [config.backup_schedule_seconds / 2, 1].max
+      deadline = monotonic_now + limit
+      source = validate_r2_sync(deadline: deadline)
+      # The checks count toward the same limit.
+      r2_time_left!(deadline)
+      remaining = [(deadline - monotonic_now).ceil, 1].max
+      r2_rclone(['sync', source, config.required_value('R2_SYNC_DESTINATION'), '--max-duration', "#{remaining}s",
+                 '--retries', '1', '--update', '--use-server-modtime'])
+    rescue CommandError => e
+      raise unless e.status == RCLONE_DURATION_EXCEEDED
 
-      mode = config.value('R2_SYNC_MODE') || 'sync'
-      raise ConfigurationError, 'R2_SYNC_MODE must be sync or copy' unless ConfigFile::R2_MODES.include?(mode)
-
-      spec = CommandSpec.new(
-        argv: ['rclone', mode, config.value('R2_SYNC_SOURCE'), config.required_value('R2_SYNC_DESTINATION')],
-        env: Restic.environment_for(config)
-      )
-      @rclone ? @rclone.call(spec) : Command.capture(spec, redactor: redactor)
+      raise CommandError.new("r2 sync stopped after #{limit}s, half the backup schedule; the next backup continues it",
+                             command: e.command, status: e.status, stdout: e.stdout, stderr: e.stderr)
     end
 
-    # `rclone sync` deletes what is not in R2, so the destination and an S3
-    # restic repository (s3:s3.amazonaws.com/bucket/path) must not contain each other.
-    def r2_destination_overlaps_restic?
-      return false unless config.restic_repository.to_s.start_with?('s3:')
+    # Checks the final env (accessory env included); any doubt refuses the sync.
+    def validate_r2_sync(deadline: nil)
+      r2_keys = %w[RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY]
+      config.validate_secrets('r2', r2_keys)
+      config.validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY])
+      r2_keys.each do |key|
+        raise ConfigurationError, "r2 sync requires #{key}; set r2 access_key_id and secret_access_key" unless config.value(key)
+      end
+      source = config.value('R2_SYNC_SOURCE')
+      raise ConfigurationError, 'R2_SYNC_SOURCE must be kamalbackupr2:bucket' unless r2_source_valid?(source)
 
-      restic = config.restic_repository.delete_prefix('s3:').sub(%r{\A[a-z]+://}i, '')
-                     .split('/').reject(&:empty?).drop(1)
-      destination = config.value('R2_SYNC_DESTINATION').to_s.delete_prefix('kamalbackups3:').split('/')
-      size = [restic.size, destination.size].min
-      restic.first(size) == destination.first(size)
+      destination = r2_destination_segments
+      # Never mirror a restic repository out of R2.
+      if (root = r2_restic_repositories(source, RESTIC_TREE_FILTERS, deadline: deadline).first)
+        location = [source.delete_prefix('kamalbackupr2:'), root].reject { |part| part == '.' }.join('/')
+        raise ConfigurationError, "r2 bucket holds a restic repository at #{location}; the mirror does not copy restic repositories"
+      end
+      if (repository = r2_restic_repository_at(destination, deadline: deadline))
+        raise ConfigurationError, "r2 destination overlaps the restic repository at #{repository}; use separate prefixes"
+      end
+
+      source
+    end
+
+    def r2_source_valid?(source)
+      bucket = source.to_s.delete_prefix('kamalbackupr2:')
+      source.to_s.start_with?('kamalbackupr2:') && !bucket.empty? && !bucket.include?('/')
+    end
+
+    def r2_destination_segments
+      destination = config.required_value('R2_SYNC_DESTINATION')
+      segments = destination.delete_prefix('kamalbackups3:').split('/')
+      unless destination.start_with?('kamalbackups3:') && segments.size >= 2 &&
+             segments.none? { |segment| segment.empty? || %w[. ..].include?(segment) }
+        raise ConfigurationError, 'R2_SYNC_DESTINATION must be kamalbackups3:bucket/prefix, not a whole bucket'
+      end
+
+      segments
+    end
+
+    RCLONE_DIRECTORY_NOT_FOUND = 3
+    RCLONE_DURATION_EXCEEDED = 10
+    # restic key file name (SHA-256).
+    RESTIC_KEY_FILE = /\A[0-9a-f]{64}\z/
+    # Files that mark a restic repository: in the folder itself, or anywhere below it.
+    RESTIC_FOLDER_FILTERS = %w[/config /keys/*].freeze
+    # Unanchored rclone globs match at any depth, the root included.
+    RESTIC_TREE_FILTERS = %w[config keys/*].freeze
+
+    # Looks on S3 for a restic repository above, at or below the destination.
+    # Returns its bucket/path, or nil.
+    def r2_restic_repository_at(destination, deadline: nil)
+      (1...destination.size).each do |depth|
+        path = destination.first(depth).join('/')
+        return path if r2_restic_repositories("kamalbackups3:#{path}", RESTIC_FOLDER_FILTERS, deadline: deadline).any?
+      end
+
+      path = destination.join('/')
+      root = r2_restic_repositories("kamalbackups3:#{path}", RESTIC_TREE_FILTERS, deadline: deadline).first
+      root && (root == '.' ? path : "#{path}/#{root}")
+    end
+
+    # Folders holding both config and keys/<id>, i.e. a restic repository.
+    def r2_restic_repositories(remote, filters, deadline: nil)
+      names = r2_list(remote, filters, deadline: deadline)
+      configs = names.filter_map { |name| File.dirname(name) if File.basename(name) == 'config' }
+      names.filter_map do |name|
+        keys, id = File.split(name)
+        root = File.dirname(keys)
+        root if File.basename(keys) == 'keys' && id.match?(RESTIC_KEY_FILE) && configs.include?(root)
+      end.uniq
+    end
+
+    def r2_list(remote, filters, deadline: nil)
+      r2_time_left!(deadline)
+      includes = filters.flat_map { |filter| ['--include', filter] }
+      result = r2_rclone(['lsf', '-R', '--files-only', *includes, remote], log: false)
+      output = result.respond_to?(:stdout) ? result.stdout : result
+      output.is_a?(String) ? output.lines.map(&:strip).reject(&:empty?) : []
+    rescue CommandError => e
+      # Missing folder or bucket: nothing in it.
+      return [] if e.status == RCLONE_DIRECTORY_NOT_FOUND
+
+      raise
+    end
+
+    # Stops the checks once the sync limit has passed.
+    def r2_time_left!(deadline)
+      return if deadline.nil? || monotonic_now < deadline
+
+      raise ConfigurationError,
+            'r2 checks used up the sync limit, half the backup schedule, so the mirror did not sync; ' \
+            'set a longer backup.schedule'
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def r2_rclone(args, log: true)
+      spec = CommandSpec.new(argv: ['rclone', *args], env: Restic.environment_for(config))
+      @rclone ? @rclone.call(spec) : Command.capture(spec, redactor: redactor, log: log)
     end
 
     def restic

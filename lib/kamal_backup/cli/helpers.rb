@@ -279,7 +279,7 @@ module KamalBackup
           config_paths: [Config::SHARED_CONFIG_PATH],
           load_project_defaults: false
         )
-        config.validate_backup(check_files: false)
+        config.validate_backup(check_files: false, require_secrets: config.backup_enabled?)
       end
 
       def confirm!(message)

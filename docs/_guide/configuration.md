@@ -246,8 +246,9 @@ r2:
 {: data-title="config/kamal-backup.yml"}
 
 Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. The sync runs after the
-restic backup is recorded, so a failed sync never loses that backup.
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. `bucket` is the whole R2
+bucket's name, without a path. The sync runs after the restic backup is recorded, so a failed sync never loses that
+backup.
 
 To keep the AWS credentials under other secret names, map them in `restic.s3`:
 
@@ -264,14 +265,40 @@ restic:
 Remove `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the accessory env when you do, because values set there
 take precedence over `restic.s3`.
 
-`destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so never let
-the prefix contain the restic repository or another app's mirror. `kamal-backup` refuses a destination that contains
-an `s3:` restic repository or sits inside it, so keep the repository in its own folder, such as `my-backups/restic`
-next to `my-backups/r2-production`. Enable versioning on the S3 bucket to keep deleted
-or overwritten objects.
+`destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so keep the
+restic repository and other apps' mirrors in their own folders, such as `my-backups/restic` next to
+`my-backups/r2-production`. Before each sync, `kamal-backup` lists the destination bucket and refuses to sync when a
+restic repository (a folder with a `config` file and a `keys/` folder) is in a folder above the destination, at it,
+or anywhere below it. This works however `restic.repository` is written, and it also protects other apps'
+repositories. It also refuses an R2 bucket that holds a restic repository, because the mirror does not copy restic
+repositories. These checks also apply when the accessory env sets `R2_SYNC_DESTINATION` directly, and
+`kamal-backup validate` run inside the accessory runs them without syncing. Run from your machine, `validate` does not
+check the R2 mirror. The check lists the bucket root and every folder above the destination, so the AWS credentials need
+`s3:ListBucket` on the whole destination bucket. A policy that limits listing to the destination prefix with an
+`s3:prefix` condition makes every sync stop with an access error.
 
-Set `mode: copy` to run `rclone copy` instead. It never deletes from S3, so objects removed from R2 stay in the
-copy, and the prefix keeps growing. Both modes overwrite objects that changed in R2.
+A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and the checks before it count toward
+that limit. Once the checks pass it, the mirror stops without syncing and the backup command reports it. A listing
+that has already started runs to the end, so choose a `backup.schedule` long enough to list both buckets. The scheduler waits a full
+`backup.schedule` after each backup and its sync finish, so a slow or stalled sync postpones the next database backup
+by at most that limit: with `1d`, backups can be up to 36 hours apart while a long sync runs. When it stops at that
+limit, it deletes nothing, the backup command reports the stop, and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.
+rclone does not retry a failed sync within the same backup, so a retry never extends that limit: the next backup
+retries instead. An object that takes longer than the limit to copy starts over each time and is never mirrored, and
+nothing is deleted until a sync finishes, so choose a `backup.schedule` at least twice as long as the
+largest object takes to copy.
+
+If a `{ secret: NAME }` in `r2` or `restic.s3` is not set, a backup stops with an error that names it instead of
+running rclone or restic without credentials. When `restic.repository` is set and is neither `s3:` nor `rclone:`,
+restic does not use the `restic.s3` secrets, so the backup is still taken and recorded and only the mirror stops.
+Restores, other commands and an accessory with `backup.enabled: false` do not require the `restic.s3` secrets,
+so they can use AWS credentials from elsewhere, such as `~/.aws/credentials`. Enable versioning on the S3 bucket to
+keep deleted or overwritten objects.
+
+Each run compares the modification times rclone lists, without reading every object's metadata, so unchanged objects
+cost no extra requests. An object changed in R2 after its last copy is copied again, unless it kept the same size and R2 has no MD5 for it, as with a multipart upload. An object replaced in R2 while
+the mirror is copying its old version can keep that old version until it changes again. Keys that are never
+overwritten, such as Active Storage's, are not affected.
 
 ## SFTP repositories
 

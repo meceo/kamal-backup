@@ -724,7 +724,6 @@ class ConfigTest < Minitest::Test
     assert_equal 'https://account.r2.cloudflarestorage.com', config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT')
     assert_equal 'r2-secret', config.value('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY')
     assert_equal 'eu-central-1', config.value('RCLONE_CONFIG_KAMALBACKUPS3_REGION')
-    assert_equal 'sync', config.value('R2_SYNC_MODE')
   end
 
   def test_r2_and_restic_s3_sections_reject_unknown_keys
@@ -741,11 +740,9 @@ class ConfigTest < Minitest::Test
     end
   end
 
-  def test_r2_section_accepts_only_sync_or_copy_mode
-    assert_equal 'copy', r2_config("destination: my-backups/r2\n  mode: copy\n").value('R2_SYNC_MODE')
-
-    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mode: purge\n") }
-    assert_match(/mode must be sync or copy/, error.message)
+  def test_r2_section_rejects_a_mode
+    error = assert_raises(KamalBackup::ConfigurationError) { r2_config("destination: my-backups/r2\n  mode: copy\n") }
+    assert_match(/r2 contains unknown key "mode"/, error.message)
   end
 
   def test_r2_section_refuses_a_whole_bucket_destination
@@ -754,6 +751,68 @@ class ConfigTest < Minitest::Test
         r2_config("destination: #{destination}\n")
       end
       assert_match(%r{destination must be bucket/prefix}, error.message)
+    end
+  end
+
+  def test_r2_section_refuses_a_bucket_with_a_path
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production/uploads
+          region: eu-central-1
+          destination: my-backups/r2
+      YAML
+      error = assert_raises(KamalBackup::ConfigurationError) do
+        KamalBackup::Config.new(env: base_env, config_paths: [path], load_project_defaults: false)
+      end
+      assert_match(/r2 bucket must be a bucket name without a path/, error.message)
+    end
+  end
+
+  def test_restic_s3_names_a_missing_secret_for_a_backup_unless_the_env_supplies_the_key
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        restic:
+          s3:
+            access_key_id:
+              secret: BACKUP_AWS_ACCESS_KEY_ID
+            secret_access_key:
+              secret: BACKUP_AWS_SECRET_ACCESS_KEY
+      YAML
+      repository = { 'RESTIC_REPOSITORY' => 's3:s3.amazonaws.com/my-backups/restic' }
+      config = KamalBackup::Config.new(env: base_env(repository.merge('BACKUP_AWS_SECRET_ACCESS_KEY' => 'aws-secret')),
+                                       config_paths: [path], load_project_defaults: false)
+
+      # Restores and other commands can find AWS credentials elsewhere.
+      config.validate_restic(check_files: false)
+      error = assert_raises(KamalBackup::ConfigurationError) { config.validate_backup(check_files: false) }
+      assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID', error.message
+
+      config = KamalBackup::Config.new(env: base_env('BACKUP_AWS_SECRET_ACCESS_KEY' => 'aws-secret', 'AWS_ACCESS_KEY_ID' => 'aws-id'),
+                                       config_paths: [path], load_project_defaults: false)
+      assert_nil config.validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY])
+    end
+  end
+
+  def test_r2_section_can_leave_credentials_to_the_env
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          destination: my-backups/r2
+          region: eu-central-1
+      YAML
+      config = KamalBackup::Config.new(env: base_env('RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' => 'r2-id'),
+                                       config_paths: [path], load_project_defaults: false)
+
+      assert_equal 'r2-id', config.value('RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID')
     end
   end
 

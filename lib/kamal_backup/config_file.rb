@@ -5,10 +5,12 @@ require_relative 'errors'
 require_relative 'databases/base'
 
 module KamalBackup
+  # missing_secrets: env key => unset { secret: NAME }.
   ConfigData = Struct.new(:env, :database_definitions, :path_definitions, :restore_from_definitions,
-                          keyword_init: true) do
+                          :missing_secrets, keyword_init: true) do
     def self.empty
-      new(env: {}, database_definitions: nil, path_definitions: nil, restore_from_definitions: nil)
+      new(env: {}, database_definitions: nil, path_definitions: nil, restore_from_definitions: nil,
+          missing_secrets: {})
     end
   end
 
@@ -18,7 +20,6 @@ module KamalBackup
   # to the same env keys the backup accessory receives, so process ENV always
   # wins over file config through a single merge in Config.
   class ConfigFile
-    R2_MODES = %w[sync copy].freeze
     TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state r2].freeze
     LEGACY_KEYS = %w[
       app_name
@@ -52,6 +53,7 @@ module KamalBackup
     def initialize(path, env:)
       @path = path
       @env = env
+      @missing_secrets = {}
     end
 
     def data
@@ -60,11 +62,13 @@ module KamalBackup
 
       raise ConfigurationError, "#{@path} must contain a YAML mapping" unless raw.is_a?(Hash)
 
-      raw.each_with_object(ConfigData.empty) do |(raw_key, raw_value), result|
+      data = raw.each_with_object(ConfigData.empty) do |(raw_key, raw_value), result|
         key = raw_key.to_s
         validate_top_level_key!(key)
         apply(result, key, raw_value)
       end
+      data.missing_secrets.merge!(@missing_secrets)
+      data
     rescue Psych::SyntaxError => e
       raise ConfigurationError, "invalid YAML in #{@path}: #{e.message}"
     end
@@ -257,14 +261,14 @@ module KamalBackup
       env.compact
     end
 
-    # AWS credentials under any secret name; restic and the R2 sync both read AWS_*.
+    # AWS credentials under any secret name.
     def restic_s3_env(raw_value)
       context = "#{@path} restic.s3"
       hash = require_mapping(raw_value, context)
       reject_unknown_keys!(hash, %w[access_key_id secret_access_key], context)
       {
-        'AWS_ACCESS_KEY_ID' => resolve_value(hash['access_key_id'], context: context),
-        'AWS_SECRET_ACCESS_KEY' => resolve_value(hash['secret_access_key'], context: context)
+        'AWS_ACCESS_KEY_ID' => resolve_credential('AWS_ACCESS_KEY_ID', hash['access_key_id'], context),
+        'AWS_SECRET_ACCESS_KEY' => resolve_credential('AWS_SECRET_ACCESS_KEY', hash['secret_access_key'], context)
       }.compact
     end
 
@@ -317,32 +321,33 @@ module KamalBackup
       env.compact
     end
 
-    # Mirrors an R2 bucket into bucket/prefix on AWS S3 with `rclone sync`. The
-    # sync deletes objects missing from R2, so it must never target a whole bucket.
+    # R2 mirror. Destination must be bucket/prefix, never a whole bucket.
     def r2_env(raw_value)
       context = "#{@path} r2"
       hash = require_mapping(raw_value, context)
-      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region mode], context)
+      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region], context)
       destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
       raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
 
-      mode = normalize_value(hash.fetch('mode', 'sync'))
-      raise ConfigurationError, "#{context} mode must be sync or copy" unless R2_MODES.include?(mode)
+      # Bucket name only, no path.
+      bucket = required_string(hash, 'bucket', context).strip
+      raise ConfigurationError, "#{context} bucket must be a bucket name without a path" if bucket.include?('/')
 
       {
         'RCLONE_CONFIG_KAMALBACKUPR2_TYPE' => 's3',
         'RCLONE_CONFIG_KAMALBACKUPR2_PROVIDER' => 'Cloudflare',
         'RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT' => required_string(hash, 'endpoint', context),
-        'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' => resolve_value(hash['access_key_id'], context: context),
-        'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' => resolve_value(hash['secret_access_key'], context: context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID', hash['access_key_id'], context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY', hash['secret_access_key'], context),
         'RCLONE_CONFIG_KAMALBACKUPS3_TYPE' => 's3',
         'RCLONE_CONFIG_KAMALBACKUPS3_PROVIDER' => 'AWS',
         'RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH' => 'true',
         'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
         'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
-        'R2_SYNC_SOURCE' => "kamalbackupr2:#{required_string(hash, 'bucket', context)}",
-        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}",
-        'R2_SYNC_MODE' => mode
+        'R2_SYNC_SOURCE' => "kamalbackupr2:#{bucket}",
+        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
       }.compact
     end
 
@@ -362,6 +367,13 @@ module KamalBackup
       else
         normalize_value(raw_value)
       end
+    end
+
+    # Remembers an unset secret so validate can name it.
+    def resolve_credential(env_key, raw_value, context)
+      missing = missing_secrets_for(raw_value)
+      @missing_secrets[env_key] = missing.first unless missing.empty?
+      resolve_value(raw_value, context: context)
     end
 
     def missing_secrets_for(raw_value)

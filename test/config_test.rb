@@ -786,7 +786,6 @@ class ConfigTest < Minitest::Test
       config = KamalBackup::Config.new(env: base_env(repository.merge('BACKUP_AWS_SECRET_ACCESS_KEY' => 'aws-secret')),
                                        config_paths: [path], load_project_defaults: false)
 
-      # Restores and other commands can find AWS credentials elsewhere.
       config.validate_restic(check_files: false)
       error = assert_raises(KamalBackup::ConfigurationError) { config.validate_backup(check_files: false) }
       assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID', error.message

@@ -293,7 +293,6 @@ module KamalBackup
       validate_restic_password(check_files: check_files)
     end
 
-    # Missing only if nothing else (e.g. the accessory env) sets the key.
     def validate_secrets(section, keys)
       missing = keys.filter_map { |key| @missing_secrets[key] if value(key).nil? }
       return if missing.empty?
@@ -301,7 +300,6 @@ module KamalBackup
       raise ConfigurationError, "#{section} requires missing secret #{missing.join(', ')}"
     end
 
-    # Only a backup to an S3 repository requires restic.s3 secrets.
     def validate_backup(check_files: true, require_secrets: true)
       validate_restic(check_files: check_files)
       validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY]) if require_secrets && restic_repository_may_use_s3?
@@ -525,7 +523,6 @@ module KamalBackup
       nil
     end
 
-    # A repository file or an rclone remote may be S3 too.
     def restic_repository_may_use_s3?
       repository = restic_repository
       repository.nil? || repository.start_with?('s3:', 'rclone:')

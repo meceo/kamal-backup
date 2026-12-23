@@ -281,7 +281,7 @@ A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and th
 that limit. Once the checks pass it, the mirror stops without syncing and the backup command reports it. A listing
 that has already started runs to the end, so choose a `backup.schedule` long enough to list both buckets. The scheduler waits a full
 `backup.schedule` after each backup and its sync finish, so a slow or stalled sync postpones the next database backup
-by at most that limit: with `1d`, backups can be up to 36 hours apart while a long sync runs. When it stops at that
+by that limit, plus any listing still running when it ran out: with `1d`, backups are about 36 hours apart while a long sync runs. When it stops at that
 limit, it deletes nothing, the backup command reports the stop, and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.
 rclone does not retry a failed sync within the same backup, so a retry never extends that limit: the next backup
 retries instead. An object that takes longer than the limit to copy starts over each time and is never mirrored, and

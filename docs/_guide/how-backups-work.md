@@ -55,6 +55,8 @@ A failed database export stops the run: later databases and file paths are not b
 
 `kamal-backup backup` prints an `ERROR` line and exits non-zero. The scheduler has to keep running, so it logs `ERROR [kamal-backup] backup failed at ...` to stderr and tries again at the next `backup.schedule`. Alert on that line in your log monitoring.
 
+With an [`r2` mirror](/configuration/#mirroring-a-cloudflare-r2-bucket-to-aws-s3) configured, the same `ERROR` line and non-zero exit also appear when the mirror fails or stops at its time limit after the backup was recorded. That backup's snapshots are in the repository (`kamal-backup list`). The first sync of a large bucket can log this line on several runs in a row until it finishes, so read the rest of the line to tell a mirror problem from a failed backup.
+
 Versions before 0.4.1 piped the export into restic, so a failed export could still leave a snapshot holding a truncated dump. Those snapshots look normal in `kamal-backup list`, and `restic check` passes. If a run from one of those versions logged a failed backup, do not rely on the snapshot taken at that time.
 
 ## What gets backed up

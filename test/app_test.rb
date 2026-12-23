@@ -228,18 +228,14 @@ class AppTest < Minitest::Test
   def test_backup_refuses_an_r2_sync_that_would_touch_a_restic_repository
     repository = ['config', "keys/#{RESTIC_KEY_ID}"]
     [
-      # A repository in a folder above the destination.
       ['kamalbackups3:my-backups/r2', { 'my-backups' => repository }, 'my-backups'],
       ['kamalbackups3:a/b/c/r2', { 'a/b' => repository }, 'a/b'],
-      # The destination is the repository.
       ['kamalbackups3:my-backups/restic', { 'my-backups/restic' => repository }, 'my-backups/restic'],
-      # A repository anywhere below the destination, which sync would delete.
       ['kamalbackups3:my-backups/app', { 'my-backups/app' => ['restic/config', "restic/keys/#{RESTIC_KEY_ID}"] },
        'my-backups/app/restic']
     ].each do |destination, listings, found|
       Dir.mktmpdir do |dir|
         calls = []
-        # The restic repository setting plays no part: what is on S3 decides.
         app = r2_overlap_app(dir, 'b2:elsewhere:restic', destination, fake_rclone(calls, listings))
 
         error = assert_raises(KamalBackup::ConfigurationError, destination) { app.backup }
@@ -254,7 +250,6 @@ class AppTest < Minitest::Test
   def test_backup_syncs_r2_over_mirrored_files_that_only_look_like_restic
     Dir.mktmpdir do |dir|
       calls = []
-      # A keys/ folder without a config file beside it is the app's own data.
       listings = { 'my-backups/r2' => ["settings/keys/#{RESTIC_KEY_ID}", 'other/config', 'certs/keys/id.pem', 'certs/config'] }
       app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
                            fake_rclone(calls, listings))
@@ -331,10 +326,30 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::CommandError) { app.backup }
 
-      # One try, because each rclone retry would start a fresh --max-duration window.
       assert_equal %w[--max-duration 1800s --retries 1], r2_sync_calls(calls).first[4, 4]
       assert_equal 'r2 sync stopped after 1800s, half the backup schedule; the next backup continues it', error.message
       assert_equal 10, error.status
+    end
+  end
+
+  def test_backup_keeps_only_the_end_of_rclone_output_when_the_r2_sync_fails
+    Dir.mktmpdir do |dir|
+      stderr = (1..5000).map { |index| "ERROR : object-#{index}: Failed to copy: AccessDenied\n" }.join
+      rclone = lambda do |spec|
+        raise KamalBackup::CommandError.new('command failed', command: spec, status: 1, stderr: stderr) unless spec.argv[1] == 'lsf'
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_match(/\Ar2 sync failed \(1\) after the backup was recorded; last rclone output:\n/, error.message)
+      assert_includes error.message, 'object-5000:'
+      assert_includes error.message, 'object-4981:'
+      refute_includes error.message, 'object-4980:'
+      assert_equal 1, error.status
+      assert File.file?(app.config.last_backup_path)
     end
   end
 
@@ -344,7 +359,6 @@ class AppTest < Minitest::Test
       now = 0.0
       rclone = lambda do |spec|
         calls << spec.argv
-        # Each listing of a large bucket takes 500 seconds.
         now += 500 if spec.argv[1] == 'lsf'
         ''
       end
@@ -353,15 +367,12 @@ class AppTest < Minitest::Test
 
       app.stub(:monotonic_now, -> { now }) { app.backup }
 
-      # R2, the bucket root and the destination took 1500s of the 1800s limit.
       assert_equal 3, r2_listed_paths(calls).size
       assert_equal %w[--max-duration 300s], r2_sync_calls(calls).first[4, 2]
     end
   end
 
   def test_backup_stops_the_r2_mirror_when_the_checks_use_up_the_sync_limit
-    # 1000s listings pass the 1800s limit before the destination is listed;
-    # 700s listings finish all three checks but leave no time to sync.
     { 1000 => 2, 700 => 3 }.each do |seconds, listed|
       Dir.mktmpdir do |dir|
         calls = []
@@ -418,7 +429,6 @@ class AppTest < Minitest::Test
       app = KamalBackup::App.new(config: config, restic: FakeRestic.new, database: FakeDatabase.new,
                                  rclone: ->(spec) { calls << spec })
 
-      # The B2 repository needs no AWS credentials, so only the mirror stops.
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
 
       assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, BACKUP_AWS_SECRET_ACCESS_KEY', error.message
@@ -1948,8 +1958,6 @@ class AppTest < Minitest::Test
     )
   end
 
-  # Records every rclone call and answers `rclone lsf` with the object names
-  # listed for that path, as if S3 held only those objects.
   def fake_rclone(calls, listings = {})
     lambda do |spec|
       calls << spec.argv

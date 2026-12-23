@@ -5,7 +5,6 @@ require_relative 'errors'
 require_relative 'databases/base'
 
 module KamalBackup
-  # missing_secrets: env key => unset { secret: NAME }.
   ConfigData = Struct.new(:env, :database_definitions, :path_definitions, :restore_from_definitions,
                           :missing_secrets, keyword_init: true) do
     def self.empty
@@ -261,7 +260,6 @@ module KamalBackup
       env.compact
     end
 
-    # AWS credentials under any secret name.
     def restic_s3_env(raw_value)
       context = "#{@path} restic.s3"
       hash = require_mapping(raw_value, context)
@@ -321,7 +319,6 @@ module KamalBackup
       env.compact
     end
 
-    # R2 mirror. Destination must be bucket/prefix, never a whole bucket.
     def r2_env(raw_value)
       context = "#{@path} r2"
       hash = require_mapping(raw_value, context)
@@ -329,7 +326,6 @@ module KamalBackup
       destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
       raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
 
-      # Bucket name only, no path.
       bucket = required_string(hash, 'bucket', context).strip
       raise ConfigurationError, "#{context} bucket must be a bucket name without a path" if bucket.include?('/')
 
@@ -369,7 +365,6 @@ module KamalBackup
       end
     end
 
-    # Remembers an unset secret so validate can name it.
     def resolve_credential(env_key, raw_value, context)
       missing = missing_secrets_for(raw_value)
       @missing_secrets[env_key] = missing.first unless missing.empty?

@@ -307,6 +307,11 @@ retries instead. An object that takes longer than the limit to copy starts over 
 nothing is deleted until a sync finishes, so choose a `backup.schedule` at least twice as long as the
 largest object takes to copy.
 
+rclone copies objects larger than 200 MiB to S3 as multipart uploads. When a sync stops at its limit, or the accessory
+is stopped or rebooted while a sync runs, an unfinished upload can leave its parts in the bucket: S3 bills for them,
+but no listing shows them. Add a lifecycle rule to the destination bucket that aborts incomplete multipart uploads
+after a few days.
+
 If a `{ secret: NAME }` in `r2` or `restic.s3` is not set, a backup stops with an error that names it instead of
 running rclone or restic without credentials. When `restic.repository` is set and is neither `s3:` nor `rclone:`,
 restic does not use the `restic.s3` secrets, so the backup is still taken and recorded and only the mirror stops.

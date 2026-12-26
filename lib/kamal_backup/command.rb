@@ -74,6 +74,31 @@ module KamalBackup
         raise command_not_found(spec, e)
       end
 
+      def first_line(spec, redactor:)
+        Open3.popen3(spec.env, *spec.argv) do |stdin, stdout, stderr, wait_thread|
+          stdin.close
+          stderr_reader = Thread.new { stderr.read }
+          line = stdout.gets
+          if line
+            begin
+              Process.kill('TERM', wait_thread.pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            wait_thread.join
+            stderr_reader.join
+            return line
+          end
+
+          status = wait_thread.value
+          raise command_failure(spec, status.exitstatus, '', stderr_reader.value, redactor) unless status.success?
+
+          nil
+        end
+      rescue Errno::ENOENT => e
+        raise command_not_found(spec, e)
+      end
+
       def capture_pty(spec, redactor:, tee_stdout: nil)
         output = +''
         tee_buffer = +''

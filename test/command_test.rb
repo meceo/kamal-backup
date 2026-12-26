@@ -37,6 +37,23 @@ class CommandTest < Minitest::Test
     assert_equal 0, result.status
   end
 
+  def test_first_line_returns_the_first_line_without_waiting_for_the_rest
+    redactor = KamalBackup::Redactor.new(env: {})
+    spec = KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', "$stdout.sync = true; puts 'first'; sleep 30"])
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_equal "first\n", KamalBackup::Command.first_line(spec, redactor: redactor)
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
+
+    assert_nil KamalBackup::Command.first_line(KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', '']),
+                                               redactor: redactor)
+    error = assert_raises(KamalBackup::CommandError) do
+      KamalBackup::Command.first_line(KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', 'warn "bad"; exit 3']),
+                                      redactor: redactor)
+    end
+    assert_equal 3, error.status
+  end
+
   def test_capture_pty_streams_redacted_output
     out = StringIO.new
     redactor = KamalBackup::Redactor.new(env: { 'RESTIC_PASSWORD' => 'supersecret123' })

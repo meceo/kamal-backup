@@ -815,6 +815,21 @@ class ConfigTest < Minitest::Test
     end
   end
 
+  def test_r2_section_takes_its_own_destination_credentials
+    config = r2_config("destination: my-backups/r2\n  destination_access_key_id:\n    secret: R2_ACCESS_KEY_ID\n" \
+                       "  destination_secret_access_key:\n    secret: R2_SECRET_ACCESS_KEY\n")
+
+    assert_equal 'false', config.value('RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH')
+    assert_equal 'r2-id', config.value('RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID')
+    assert_equal 'r2-secret', config.value('RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY')
+    assert_equal 'true', r2_config("destination: my-backups/r2\n").value('RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH')
+
+    error = assert_raises(KamalBackup::ConfigurationError) do
+      r2_config("destination: my-backups/r2\n  destination_access_key_id: id\n")
+    end
+    assert_match(/needs both destination_access_key_id and destination_secret_access_key/, error.message)
+  end
+
   private
 
   def r2_config(destination_line)

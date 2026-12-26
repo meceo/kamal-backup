@@ -322,12 +322,16 @@ module KamalBackup
     def r2_env(raw_value)
       context = "#{@path} r2"
       hash = require_mapping(raw_value, context)
-      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region], context)
+      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region
+                                    destination_access_key_id destination_secret_access_key], context)
       destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
       raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
 
       bucket = required_string(hash, 'bucket', context).strip
       raise ConfigurationError, "#{context} bucket must be a bucket name without a path" if bucket.include?('/')
+
+      own_keys = %w[destination_access_key_id destination_secret_access_key].count { |key| hash.key?(key) }
+      raise ConfigurationError, "#{context} needs both destination_access_key_id and destination_secret_access_key" if own_keys == 1
 
       {
         'RCLONE_CONFIG_KAMALBACKUPR2_TYPE' => 's3',
@@ -339,12 +343,23 @@ module KamalBackup
           resolve_credential('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY', hash['secret_access_key'], context),
         'RCLONE_CONFIG_KAMALBACKUPS3_TYPE' => 's3',
         'RCLONE_CONFIG_KAMALBACKUPS3_PROVIDER' => 'AWS',
-        'RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH' => 'true',
+        'RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH' => own_keys.zero?.to_s,
         'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
         'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
         'R2_SYNC_SOURCE' => "kamalbackupr2:#{bucket}",
         'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
-      }.compact
+      }.merge(r2_destination_credentials(hash, context, own_keys)).compact
+    end
+
+    def r2_destination_credentials(hash, context, own_keys)
+      return {} if own_keys.zero?
+
+      {
+        'RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID', hash['destination_access_key_id'], context),
+        'RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY', hash['destination_secret_access_key'], context)
+      }
     end
 
     def reject_unknown_keys!(hash, known, context)

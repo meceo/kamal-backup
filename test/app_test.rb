@@ -250,7 +250,8 @@ class AppTest < Minitest::Test
   def test_backup_syncs_r2_over_mirrored_files_that_only_look_like_restic
     Dir.mktmpdir do |dir|
       calls = []
-      listings = { 'my-backups/r2' => ["settings/keys/#{RESTIC_KEY_ID}", 'other/config', 'certs/keys/id.pem', 'certs/config'] }
+      listings = { 'my-backups/r2' => ["settings/keys/#{RESTIC_KEY_ID}", 'other/config', 'certs/keys/id.pem', 'certs/config'],
+                   'kamalbackupr2:production' => ['image.png'] }
       app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
                            fake_rclone(calls, listings))
 
@@ -353,13 +354,120 @@ class AppTest < Minitest::Test
     end
   end
 
+  def test_backup_refuses_to_empty_the_mirror_from_an_empty_r2_bucket
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                           fake_rclone(calls, 'my-backups/r2' => ['image.png']))
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_match(%r{r2 bucket production lists no objects but the mirror at my-backups/r2 has some}, error.message)
+      assert_empty r2_sync_calls(calls)
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_only_on_the_first_sync
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', fake_rclone(calls))
+
+      app.backup(force: true)
+      first = r2_listed_paths(calls)
+      calls.clear
+      app.backup(force: true)
+
+      assert_equal %w[kamalbackups3:my-backups kamalbackups3:my-backups/r2 kamalbackupr2:production
+                      kamalbackups3:my-backups/r2], first
+      assert_equal %w[kamalbackups3:my-backups kamalbackups3:my-backups/r2], r2_listed_paths(calls)
+      assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_again_after_the_restic_repository_moves
+    Dir.mktmpdir do |dir|
+      calls = []
+      below = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
+
+        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
+          .fetch(spec.argv.last, []).join("\n")
+      end
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+        .backup(force: true)
+      below.replace(['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
+      calls.clear
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/r2/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
+                   error.message
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_again_after_the_restic_repository_file_changes
+    Dir.mktmpdir do |dir|
+      calls = []
+      below = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
+
+        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
+          .fetch(spec.argv.last, []).join("\n")
+      end
+      repository_file = File.join(dir, 'restic-repository')
+      File.write(repository_file, "s3:s3.amazonaws.com/my-backups/restic\n")
+      file_env = { 'RESTIC_REPOSITORY' => nil, 'RESTIC_REPOSITORY_FILE' => repository_file }
+      r2_overlap_app(dir, nil, 'kamalbackups3:my-backups/r2', rclone, file_env).backup(force: true)
+      File.write(repository_file, "s3:s3.amazonaws.com/my-backups/r2/restic\n")
+      below.replace(['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
+      calls.clear
+      app = r2_overlap_app(dir, nil, 'kamalbackups3:my-backups/r2', rclone, file_env)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
+                   error.message
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_keeps_the_restic_repository_out_of_the_r2_check_record
+    Dir.mktmpdir do |dir|
+      app = r2_overlap_app(dir, 'rest:https://backup:hunter2@restic.example.com/app', 'kamalbackups3:my-backups/r2',
+                           fake_rclone([]))
+
+      app.backup
+
+      refute_includes File.read(File.join(dir, 'state', 'r2_checked.json')), 'hunter2'
+    end
+  end
+
+  def test_backup_r2_check_record_does_not_depend_on_the_restic_repository_password
+    digests = %w[hunter2 swordfish].map do |password|
+      Dir.mktmpdir do |dir|
+        r2_overlap_app(dir, "rest:https://backup:#{password}@restic.example.com/app", 'kamalbackups3:my-backups/r2',
+                       fake_rclone([])).backup
+        JSON.parse(File.read(File.join(dir, 'state', 'r2_checked.json'))).fetch('restic_repository')
+      end
+    end
+
+    assert_equal digests.first, digests.last
+  end
+
   def test_backup_counts_the_r2_checks_against_the_sync_limit
     Dir.mktmpdir do |dir|
       calls = []
       now = 0.0
       rclone = lambda do |spec|
         calls << spec.argv
-        now += 500 if spec.argv[1] == 'lsf'
+        now += 400 if spec.argv.include?('--include')
         ''
       end
       app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
@@ -367,8 +475,8 @@ class AppTest < Minitest::Test
 
       app.stub(:monotonic_now, -> { now }) { app.backup }
 
-      assert_equal 3, r2_listed_paths(calls).size
-      assert_equal %w[--max-duration 300s], r2_sync_calls(calls).first[4, 2]
+      assert_equal 4, r2_listed_paths(calls).size
+      assert_equal %w[--max-duration 200s], r2_sync_calls(calls).first[4, 2]
     end
   end
 
@@ -379,7 +487,7 @@ class AppTest < Minitest::Test
         now = 0.0
         rclone = lambda do |spec|
           calls << spec.argv
-          now += seconds if spec.argv[1] == 'lsf'
+          now += seconds if spec.argv.include?('--include')
           ''
         end
         app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
@@ -462,6 +570,7 @@ class AppTest < Minitest::Test
       assert r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
                             fake_rclone(calls)).validate
       assert_empty r2_sync_calls(calls)
+      refute(calls.any? { |argv| argv.include?('config') && !argv.include?('/config') })
     end
   end
 
@@ -1970,6 +2079,6 @@ class AppTest < Minitest::Test
   end
 
   def r2_listed_paths(calls)
-    calls.select { |argv| argv[1] == 'lsf' }.map(&:last)
+    calls.select { |argv| argv[1] == 'lsf' && argv.include?('--include') }.map(&:last)
   end
 end

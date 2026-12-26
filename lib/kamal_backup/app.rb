@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest'
 require 'fileutils'
 require 'json'
 require 'time'
@@ -53,7 +54,7 @@ module KamalBackup
 
     def validate(check_files: true)
       config.validate_backup(check_files: check_files, require_secrets: config.backup_enabled?)
-      validate_r2_sync if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
+      validate_r2_sync(full: false) if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
       true
     end
 
@@ -602,6 +603,7 @@ module KamalBackup
       limit = [config.backup_schedule_seconds / 2, 1].max
       deadline = monotonic_now + limit
       source = validate_r2_sync(deadline: deadline)
+      refuse_to_empty_the_mirror!(source, deadline)
       r2_time_left!(deadline)
       remaining = [(deadline - monotonic_now).ceil, 1].max
       r2_rclone(['sync', source, config.required_value('R2_SYNC_DESTINATION'), '--max-duration', "#{remaining}s",
@@ -618,26 +620,85 @@ module KamalBackup
       raise CommandError.new(message, command: e.command, status: e.status, stdout: '', stderr: tail)
     end
 
-    def validate_r2_sync(deadline: nil)
-      r2_keys = %w[RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY]
-      config.validate_secrets('r2', r2_keys)
-      config.validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY])
-      r2_keys.each do |key|
-        raise ConfigurationError, "r2 sync requires #{key}; set r2 access_key_id and secret_access_key" unless config.value(key)
-      end
+    def validate_r2_sync(deadline: nil, full: true)
+      config.validate_r2
       source = config.value('R2_SYNC_SOURCE')
       raise ConfigurationError, 'R2_SYNC_SOURCE must be kamalbackupr2:bucket' unless r2_source_valid?(source)
 
       destination = r2_destination_segments
+      (1..destination.size).each { |depth| r2_refuse_repository_in!(destination.first(depth).join('/'), RESTIC_FOLDER_FILTERS, deadline) }
+      return source if !full || r2_checked?(source, destination)
+
       if (root = r2_restic_repositories(source, RESTIC_TREE_FILTERS, deadline: deadline).first)
         location = [source.delete_prefix('kamalbackupr2:'), root].reject { |part| part == '.' }.join('/')
         raise ConfigurationError, "r2 bucket holds a restic repository at #{location}; the mirror does not copy restic repositories"
       end
-      if (repository = r2_restic_repository_at(destination, deadline: deadline))
-        raise ConfigurationError, "r2 destination overlaps the restic repository at #{repository}; use separate prefixes"
-      end
-
+      r2_refuse_repository_in!(destination.join('/'), RESTIC_TREE_FILTERS, deadline)
+      record_r2_checked(source, destination)
       source
+    end
+
+    def r2_refuse_repository_in!(path, filters, deadline)
+      root = r2_restic_repositories("kamalbackups3:#{path}", filters, deadline: deadline).first
+      return unless root
+
+      repository = root == '.' ? path : "#{path}/#{root}"
+      raise ConfigurationError, "r2 destination overlaps the restic repository at #{repository}; use separate prefixes"
+    end
+
+    def r2_check_path
+      File.join(config.state_dir, 'r2_checked.json')
+    end
+
+    def r2_check_record(source, destination)
+      {
+        'source' => source,
+        'endpoint' => config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT'),
+        'destination' => destination.join('/'),
+        'restic_repository' => Digest::SHA256.hexdigest(redactor.redact_string(r2_restic_repository_identity))
+      }
+    end
+
+    def r2_restic_repository_identity
+      return config.restic_repository if config.restic_repository
+
+      path = config.restic_repository_file.to_s
+      "#{path}\n#{File.read(path).strip}"
+    end
+
+    def r2_checked?(source, destination)
+      JSON.parse(File.read(r2_check_path)) == r2_check_record(source, destination)
+    rescue SystemCallError, JSON::ParserError
+      false
+    end
+
+    def record_r2_checked(source, destination)
+      FileUtils.mkdir_p(config.state_dir)
+      File.write(r2_check_path, JSON.generate(r2_check_record(source, destination)))
+    rescue SystemCallError
+      nil
+    end
+
+    def refuse_to_empty_the_mirror!(source, deadline)
+      r2_time_left!(deadline)
+      destination = config.required_value('R2_SYNC_DESTINATION')
+      return if r2_any_object?(source) || !r2_any_object?(destination)
+
+      raise ConfigurationError,
+            "r2 bucket #{source.delete_prefix('kamalbackupr2:')} lists no objects but the mirror at " \
+            "#{destination.delete_prefix('kamalbackups3:')} has some, so the sync would empty it; check r2.bucket, " \
+            'or empty the mirror yourself if R2 is empty on purpose'
+    end
+
+    def r2_any_object?(remote)
+      spec = CommandSpec.new(argv: ['rclone', 'lsf', '-R', '--files-only', remote], env: Restic.environment_for(config))
+      return !@rclone.call(spec).to_s.strip.empty? if @rclone
+
+      !Command.first_line(spec, redactor: redactor).nil?
+    rescue CommandError => e
+      return false if e.status == RCLONE_DIRECTORY_NOT_FOUND
+
+      raise
     end
 
     def r2_source_valid?(source)
@@ -663,17 +724,6 @@ module KamalBackup
     RESTIC_FOLDER_FILTERS = %w[/config /keys/*].freeze
     RESTIC_TREE_FILTERS = %w[config keys/*].freeze
 
-    def r2_restic_repository_at(destination, deadline: nil)
-      (1...destination.size).each do |depth|
-        path = destination.first(depth).join('/')
-        return path if r2_restic_repositories("kamalbackups3:#{path}", RESTIC_FOLDER_FILTERS, deadline: deadline).any?
-      end
-
-      path = destination.join('/')
-      root = r2_restic_repositories("kamalbackups3:#{path}", RESTIC_TREE_FILTERS, deadline: deadline).first
-      root && (root == '.' ? path : "#{path}/#{root}")
-    end
-
     def r2_restic_repositories(remote, filters, deadline: nil)
       names = r2_list(remote, filters, deadline: deadline)
       configs = names.filter_map { |name| File.dirname(name) if File.basename(name) == 'config' }
@@ -687,7 +737,8 @@ module KamalBackup
     def r2_list(remote, filters, deadline: nil)
       r2_time_left!(deadline)
       includes = filters.flat_map { |filter| ['--include', filter] }
-      result = r2_rclone(['lsf', '-R', '--files-only', *includes, remote], log: false)
+      depth = filters == RESTIC_FOLDER_FILTERS ? ['--max-depth', '2'] : []
+      result = r2_rclone(['lsf', '-R', '--files-only', *depth, *includes, remote], log: false)
       output = result.respond_to?(:stdout) ? result.stdout : result
       output.is_a?(String) ? output.lines.map(&:strip).reject(&:empty?) : []
     rescue CommandError => e

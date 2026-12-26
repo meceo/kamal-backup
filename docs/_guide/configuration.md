@@ -248,7 +248,21 @@ r2:
 Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. `bucket` is the whole R2
 bucket's name, without a path. The sync runs after the restic backup is recorded, so a failed sync never loses that
-backup.
+backup. The `r2` section needs version 1.2.0 or later, from the `ghcr.io/meceo/kamal-backup:master` image:
+`ghcr.io/crmne/kamal-backup` rejects it as an unknown key.
+
+Take the local gem from the same fork, because the `kamal-backup` gem on RubyGems also rejects the `r2` section, and
+commands run from your machine stop when the local version does not match the accessory's:
+
+```ruby
+gem "kamal-backup", github: "meceo/kamal-backup", branch: "master"
+```
+{: data-title="Gemfile"}
+
+After the accessory pulls a newer `master` image, run `bundle update kamal-backup` so both stay on the same version.
+
+The mirror uses the same AWS credentials as restic. To give it its own, for example when the restic repository is not
+on AWS, add `destination_access_key_id` and `destination_secret_access_key` to `r2`, each as `{ secret: NAME }`.
 
 To keep the AWS credentials under other secret names, map them in `restic.s3`:
 
@@ -267,19 +281,24 @@ take precedence over `restic.s3`.
 
 `destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so keep the
 restic repository and other apps' mirrors in their own folders, such as `my-backups/restic` next to
-`my-backups/r2-production`. Before each sync, `kamal-backup` lists the destination bucket and refuses to sync when a
-restic repository (a folder with a `config` file and a `keys/` folder) is in a folder above the destination, at it,
-or anywhere below it. This works however `restic.repository` is written, and it also protects other apps'
-repositories. It also refuses an R2 bucket that holds a restic repository, because the mirror does not copy restic
-repositories. These checks also apply when the accessory env sets `R2_SYNC_DESTINATION` directly, and
-`kamal-backup validate` run inside the accessory runs them without syncing. Run from your machine, `validate` does not
-check the R2 mirror. The check lists the bucket root and every folder above the destination, so the AWS credentials need
-`s3:ListBucket` on the whole destination bucket. A policy that limits listing to the destination prefix with an
-`s3:prefix` condition makes every sync stop with an access error.
+`my-backups/r2-production`. Before each sync, `kamal-backup` refuses to sync when a restic repository (a folder with a
+`config` file and a `keys/` folder) is in a folder above the destination or at it. On the first sync to a destination,
+it also lists the whole destination and the whole R2 bucket, and refuses a restic repository anywhere below the
+destination or anywhere in R2, because the mirror does not copy restic repositories. It remembers that check in the
+state directory, so later syncs skip those full listings until `bucket`, `endpoint`, `destination` or
+`restic.repository` (or the contents of `restic.repository_file`) changes: a restic repository put below the destination or into R2 in any other way is not caught. These checks work however `restic.repository` is written, and they also apply when the accessory env sets
+`R2_SYNC_DESTINATION` directly. The AWS credentials need `s3:ListBucket` on the whole destination bucket. A policy that
+limits listing to the destination prefix with an `s3:prefix` condition makes every sync stop with an access error.
+
+The sync also stops when the R2 bucket lists no objects but the mirror has some, because it would empty the mirror, for
+example after a typo in `bucket`. If R2 is empty on purpose, empty the mirror prefix yourself.
+
+`kamal-backup validate` run inside the accessory checks the `r2` secrets and the folders above the destination without
+syncing, and skips the full listings. Run from your machine, it checks that the `r2` secrets are set.
 
 A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and the checks before it count toward
 that limit. Once the checks pass it, the mirror stops without syncing and the backup command reports it. A listing
-that has already started runs to the end, so choose a `backup.schedule` long enough to list both buckets. The scheduler waits a full
+that has already started runs to the end, so on the first sync choose a `backup.schedule` long enough to list both buckets. The scheduler waits a full
 `backup.schedule` after each backup and its sync finish, so a slow or stalled sync postpones the next database backup
 by that limit, plus any listing still running when it ran out: with `1d`, backups are about 36 hours apart while a long sync runs. When it stops at that
 limit, it deletes nothing, the backup command reports the stop, and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.

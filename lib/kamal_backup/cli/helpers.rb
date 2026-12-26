@@ -280,6 +280,7 @@ module KamalBackup
           load_project_defaults: false
         )
         config.validate_backup(check_files: false, require_secrets: config.backup_enabled?)
+        config.validate_r2 if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
       end
 
       def confirm!(message)
@@ -383,7 +384,7 @@ module KamalBackup
         <<~YAML
           accessories:
             backup:
-              image: ghcr.io/crmne/kamal-backup:#{VERSION}
+              image: ghcr.io/meceo/kamal-backup:master
               host: your-server.example.com
               files:
                 - config/kamal-backup.yml:/app/config/kamal-backup.yml:ro

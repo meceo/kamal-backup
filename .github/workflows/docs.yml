@@ -23,4 +23,5 @@ concurrency:
 
 jobs:
   docs:
+    if: github.repository == 'crmne/kamal-backup'
     uses: crmne/jekyll-vitepress-theme/.github/workflows/publish-docs.yml@v1

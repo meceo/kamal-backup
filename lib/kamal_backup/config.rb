@@ -109,6 +109,7 @@ module KamalBackup
       @database_definitions = config_data.database_definitions
       @path_definitions = config_data.path_definitions
       @restore_from_definitions = config_data.restore_from_definitions
+      @missing_secrets = config_data.missing_secrets
       @env = base.merge(defaults.to_h).merge(config_data.env).merge(raw_env)
     end
 
@@ -292,8 +293,27 @@ module KamalBackup
       validate_restic_password(check_files: check_files)
     end
 
-    def validate_backup(check_files: true)
+    def validate_secrets(section, keys)
+      missing = keys.filter_map { |key| @missing_secrets[key] if value(key).nil? }
+      return if missing.empty?
+
+      raise ConfigurationError, "#{section} requires missing secret #{missing.join(', ')}"
+    end
+
+    R2_KEYS = %w[RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY].freeze
+    R2_DESTINATION_KEYS = %w[RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY].freeze
+
+    def validate_r2
+      validate_secrets('r2', R2_KEYS + R2_DESTINATION_KEYS)
+      validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY]) if R2_DESTINATION_KEYS.none? { |key| value(key) }
+      R2_KEYS.each do |key|
+        raise ConfigurationError, "r2 sync requires #{key}; set r2 access_key_id and secret_access_key" unless value(key)
+      end
+    end
+
+    def validate_backup(check_files: true, require_secrets: true)
       validate_restic(check_files: check_files)
+      validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY]) if require_secrets && restic_repository_may_use_s3?
       validate_database_backup(check_files: check_files)
       validate_backup_paths(check_files: check_files)
     end
@@ -420,6 +440,7 @@ module KamalBackup
         merged.database_definitions = data.database_definitions if data.database_definitions
         merged.path_definitions = data.path_definitions if data.path_definitions
         merged.restore_from_definitions = data.restore_from_definitions if data.restore_from_definitions
+        merged.missing_secrets.merge!(data.missing_secrets)
       end
     end
 
@@ -511,6 +532,11 @@ module KamalBackup
       end
     rescue URI::InvalidURIError
       nil
+    end
+
+    def restic_repository_may_use_s3?
+      repository = restic_repository
+      repository.nil? || repository.start_with?('s3:', 'rclone:')
     end
 
     def validate_restic_repository(check_files:)

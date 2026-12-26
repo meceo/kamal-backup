@@ -6,9 +6,10 @@ require_relative 'databases/base'
 
 module KamalBackup
   ConfigData = Struct.new(:env, :database_definitions, :path_definitions, :restore_from_definitions,
-                          keyword_init: true) do
+                          :missing_secrets, keyword_init: true) do
     def self.empty
-      new(env: {}, database_definitions: nil, path_definitions: nil, restore_from_definitions: nil)
+      new(env: {}, database_definitions: nil, path_definitions: nil, restore_from_definitions: nil,
+          missing_secrets: {})
     end
   end
 
@@ -18,7 +19,7 @@ module KamalBackup
   # to the same env keys the backup accessory receives, so process ENV always
   # wins over file config through a single merge in Config.
   class ConfigFile
-    TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state].freeze
+    TOP_LEVEL_KEYS = %w[app accessory databases paths restore_from restic backup state r2].freeze
     LEGACY_KEYS = %w[
       app_name
       database_adapter
@@ -51,6 +52,7 @@ module KamalBackup
     def initialize(path, env:)
       @path = path
       @env = env
+      @missing_secrets = {}
     end
 
     def data
@@ -59,11 +61,13 @@ module KamalBackup
 
       raise ConfigurationError, "#{@path} must contain a YAML mapping" unless raw.is_a?(Hash)
 
-      raw.each_with_object(ConfigData.empty) do |(raw_key, raw_value), result|
+      data = raw.each_with_object(ConfigData.empty) do |(raw_key, raw_value), result|
         key = raw_key.to_s
         validate_top_level_key!(key)
         apply(result, key, raw_value)
       end
+      data.missing_secrets.merge!(@missing_secrets)
+      data
     rescue Psych::SyntaxError => e
       raise ConfigurationError, "invalid YAML in #{@path}: #{e.message}"
     end
@@ -88,6 +92,8 @@ module KamalBackup
         result.env.merge!(backup_env(raw_value))
       when 'state'
         result.env.merge!(state_env(raw_value))
+      when 'r2'
+        result.env.merge!(r2_env(raw_value))
       end
     end
 
@@ -211,6 +217,7 @@ module KamalBackup
       env['RESTIC_REPOSITORY_FILE'] = normalize_value(hash['repository_file']) if hash.key?('repository_file')
       env.merge!(restic_password_env(hash['password'])) if hash.key?('password')
       env.merge!(restic_rest_env(hash['rest'])) if hash.key?('rest')
+      env.merge!(restic_s3_env(hash['s3'])) if hash.key?('s3')
 
       {
         'init_if_missing' => 'RESTIC_INIT_IF_MISSING',
@@ -251,6 +258,16 @@ module KamalBackup
       env['RESTIC_REST_USERNAME'] = resolve_value(username, context: "#{@path} restic.rest.username") if username
       env['RESTIC_REST_PASSWORD'] = resolve_value(hash['password'], context: "#{@path} restic.rest.password") if hash.key?('password')
       env.compact
+    end
+
+    def restic_s3_env(raw_value)
+      context = "#{@path} restic.s3"
+      hash = require_mapping(raw_value, context)
+      reject_unknown_keys!(hash, %w[access_key_id secret_access_key], context)
+      {
+        'AWS_ACCESS_KEY_ID' => resolve_credential('AWS_ACCESS_KEY_ID', hash['access_key_id'], context),
+        'AWS_SECRET_ACCESS_KEY' => resolve_credential('AWS_SECRET_ACCESS_KEY', hash['secret_access_key'], context)
+      }.compact
     end
 
     def retention_env(raw_value)
@@ -302,6 +319,54 @@ module KamalBackup
       env.compact
     end
 
+    def r2_env(raw_value)
+      context = "#{@path} r2"
+      hash = require_mapping(raw_value, context)
+      reject_unknown_keys!(hash, %w[endpoint bucket access_key_id secret_access_key destination region
+                                    destination_access_key_id destination_secret_access_key], context)
+      destination = required_string(hash, 'destination', context).split('/').reject(&:empty?)
+      raise ConfigurationError, "#{context} destination must be bucket/prefix, not a whole bucket" if destination.size < 2 || destination.intersect?(%w[. ..])
+
+      bucket = required_string(hash, 'bucket', context).strip
+      raise ConfigurationError, "#{context} bucket must be a bucket name without a path" if bucket.include?('/')
+
+      own_keys = %w[destination_access_key_id destination_secret_access_key].count { |key| hash.key?(key) }
+      raise ConfigurationError, "#{context} needs both destination_access_key_id and destination_secret_access_key" if own_keys == 1
+
+      {
+        'RCLONE_CONFIG_KAMALBACKUPR2_TYPE' => 's3',
+        'RCLONE_CONFIG_KAMALBACKUPR2_PROVIDER' => 'Cloudflare',
+        'RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT' => required_string(hash, 'endpoint', context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID', hash['access_key_id'], context),
+        'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY', hash['secret_access_key'], context),
+        'RCLONE_CONFIG_KAMALBACKUPS3_TYPE' => 's3',
+        'RCLONE_CONFIG_KAMALBACKUPS3_PROVIDER' => 'AWS',
+        'RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH' => own_keys.zero?.to_s,
+        'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
+        'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
+        'R2_SYNC_SOURCE' => "kamalbackupr2:#{bucket}",
+        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
+      }.merge(r2_destination_credentials(hash, context, own_keys)).compact
+    end
+
+    def r2_destination_credentials(hash, context, own_keys)
+      return {} if own_keys.zero?
+
+      {
+        'RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID', hash['destination_access_key_id'], context),
+        'RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY' =>
+          resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY', hash['destination_secret_access_key'], context)
+      }
+    end
+
+    def reject_unknown_keys!(hash, known, context)
+      unknown = hash.keys - known
+      raise ConfigurationError, "#{context} contains unknown key #{unknown.first.inspect}; expected #{known.join(', ')}" unless unknown.empty?
+    end
+
     def resolve_value(raw_value, context:)
       case raw_value
       when Hash
@@ -313,6 +378,12 @@ module KamalBackup
       else
         normalize_value(raw_value)
       end
+    end
+
+    def resolve_credential(env_key, raw_value, context)
+      missing = missing_secrets_for(raw_value)
+      @missing_secrets[env_key] = missing.first unless missing.empty?
+      resolve_value(raw_value, context: context)
     end
 
     def missing_secrets_for(raw_value)

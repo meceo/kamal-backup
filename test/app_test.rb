@@ -203,6 +203,436 @@ class AppTest < Minitest::Test
     end
   end
 
+  RESTIC_KEY_ID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+  def test_backup_syncs_r2_after_recording_the_restic_backup
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        raise KamalBackup::CommandError.new('rclone failed', command: spec) unless spec.argv[1] == 'lsf'
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_equal [%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2 --max-duration 43200s
+                       --retries 1 --update --use-server-modtime]],
+                   r2_sync_calls(calls)
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_refuses_an_r2_sync_that_would_touch_a_restic_repository
+    repository = ['config', "keys/#{RESTIC_KEY_ID}"]
+    [
+      ['kamalbackups3:my-backups/r2', { 'my-backups' => repository }, 'my-backups'],
+      ['kamalbackups3:a/b/c/r2', { 'a/b' => repository }, 'a/b'],
+      ['kamalbackups3:my-backups/restic', { 'my-backups/restic' => repository }, 'my-backups/restic'],
+      ['kamalbackups3:my-backups/app', { 'my-backups/app' => ['restic/config', "restic/keys/#{RESTIC_KEY_ID}"] },
+       'my-backups/app/restic']
+    ].each do |destination, listings, found|
+      Dir.mktmpdir do |dir|
+        calls = []
+        app = r2_overlap_app(dir, 'b2:elsewhere:restic', destination, fake_rclone(calls, listings))
+
+        error = assert_raises(KamalBackup::ConfigurationError, destination) { app.backup }
+
+        assert_equal "r2 destination overlaps the restic repository at #{found}; use separate prefixes", error.message
+        assert_empty r2_sync_calls(calls)
+        assert File.file?(app.config.last_backup_path)
+      end
+    end
+  end
+
+  def test_backup_syncs_r2_over_mirrored_files_that_only_look_like_restic
+    Dir.mktmpdir do |dir|
+      calls = []
+      listings = { 'my-backups/r2' => ["settings/keys/#{RESTIC_KEY_ID}", 'other/config', 'certs/keys/id.pem', 'certs/config'],
+                   'kamalbackupr2:production' => ['image.png'] }
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                           fake_rclone(calls, listings))
+
+      app.backup
+
+      assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
+  def test_backup_refuses_to_mirror_an_r2_bucket_that_holds_a_restic_repository
+    [
+      [['restic/config', "restic/keys/#{RESTIC_KEY_ID}"], 'production/restic'],
+      [['config', "keys/#{RESTIC_KEY_ID}"], 'production']
+    ].each do |in_r2, found|
+      Dir.mktmpdir do |dir|
+        calls = []
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                             fake_rclone(calls, 'kamalbackupr2:production' => in_r2))
+
+        error = assert_raises(KamalBackup::ConfigurationError, found) { app.backup }
+
+        assert_equal "r2 bucket holds a restic repository at #{found}; the mirror does not copy restic repositories",
+                     error.message
+        assert_empty r2_sync_calls(calls)
+        assert File.file?(app.config.last_backup_path)
+      end
+    end
+  end
+
+  def test_backup_syncs_r2_when_the_destination_bucket_lists_as_missing
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        raise KamalBackup::CommandError.new('directory not found', command: spec, status: 3) if spec.argv[1] == 'lsf'
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      app.backup
+
+      assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
+  def test_backup_does_not_sync_r2_when_the_destination_cannot_be_listed
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        raise KamalBackup::CommandError.new('AccessDenied', command: spec, status: 1) if spec.argv[1] == 'lsf'
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_equal 'AccessDenied', error.message
+      assert_empty r2_sync_calls(calls)
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_limits_the_r2_sync_to_half_the_schedule
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        raise KamalBackup::CommandError.new('rclone failed', command: spec, status: 10) unless spec.argv[1] == 'lsf'
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                           'BACKUP_SCHEDULE_SECONDS' => '3600')
+
+      error = assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_equal %w[--max-duration 1800s --retries 1], r2_sync_calls(calls).first[4, 4]
+      assert_equal 'r2 sync stopped after 1800s, half the backup schedule; the next backup continues it', error.message
+      assert_equal 10, error.status
+    end
+  end
+
+  def test_backup_keeps_only_the_end_of_rclone_output_when_the_r2_sync_fails
+    Dir.mktmpdir do |dir|
+      stderr = (1..5000).map { |index| "ERROR : object-#{index}: Failed to copy: AccessDenied\n" }.join
+      rclone = lambda do |spec|
+        raise KamalBackup::CommandError.new('command failed', command: spec, status: 1, stderr: stderr) unless spec.argv[1] == 'lsf'
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_match(/\Ar2 sync failed \(1\) after the backup was recorded; last rclone output:\n/, error.message)
+      assert_includes error.message, 'object-5000:'
+      assert_includes error.message, 'object-4981:'
+      refute_includes error.message, 'object-4980:'
+      assert_equal 1, error.status
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_refuses_to_empty_the_mirror_from_an_empty_r2_bucket
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                           fake_rclone(calls, 'my-backups/r2' => ['image.png']))
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_match(%r{r2 bucket production lists no objects but the mirror at my-backups/r2 has some}, error.message)
+      assert_empty r2_sync_calls(calls)
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_only_on_the_first_sync
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', fake_rclone(calls))
+
+      app.backup(force: true)
+      first = r2_listed_paths(calls)
+      calls.clear
+      app.backup(force: true)
+
+      assert_equal %w[kamalbackups3:my-backups kamalbackups3:my-backups/r2 kamalbackupr2:production
+                      kamalbackups3:my-backups/r2], first
+      assert_equal %w[kamalbackups3:my-backups kamalbackups3:my-backups/r2], r2_listed_paths(calls)
+      assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_again_after_the_restic_repository_moves
+    Dir.mktmpdir do |dir|
+      calls = []
+      below = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
+
+        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
+          .fetch(spec.argv.last, []).join("\n")
+      end
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+        .backup(force: true)
+      below.replace(['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
+      calls.clear
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/r2/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
+                   error.message
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_again_after_the_restic_repository_file_changes
+    Dir.mktmpdir do |dir|
+      calls = []
+      below = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
+
+        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
+          .fetch(spec.argv.last, []).join("\n")
+      end
+      repository_file = File.join(dir, 'restic-repository')
+      File.write(repository_file, "s3:s3.amazonaws.com/my-backups/restic\n")
+      file_env = { 'RESTIC_REPOSITORY' => nil, 'RESTIC_REPOSITORY_FILE' => repository_file }
+      r2_overlap_app(dir, nil, 'kamalbackups3:my-backups/r2', rclone, file_env).backup(force: true)
+      File.write(repository_file, "s3:s3.amazonaws.com/my-backups/r2/restic\n")
+      below.replace(['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
+      calls.clear
+      app = r2_overlap_app(dir, nil, 'kamalbackups3:my-backups/r2', rclone, file_env)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
+                   error.message
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_keeps_the_restic_repository_out_of_the_r2_check_record
+    Dir.mktmpdir do |dir|
+      app = r2_overlap_app(dir, 'rest:https://backup:hunter2@restic.example.com/app', 'kamalbackups3:my-backups/r2',
+                           fake_rclone([]))
+
+      app.backup
+
+      refute_includes File.read(File.join(dir, 'state', 'r2_checked.json')), 'hunter2'
+    end
+  end
+
+  def test_backup_r2_check_record_does_not_depend_on_the_restic_repository_password
+    digests = %w[hunter2 swordfish].map do |password|
+      Dir.mktmpdir do |dir|
+        r2_overlap_app(dir, "rest:https://backup:#{password}@restic.example.com/app", 'kamalbackups3:my-backups/r2',
+                       fake_rclone([])).backup
+        JSON.parse(File.read(File.join(dir, 'state', 'r2_checked.json'))).fetch('restic_repository')
+      end
+    end
+
+    assert_equal digests.first, digests.last
+  end
+
+  def test_backup_counts_the_r2_checks_against_the_sync_limit
+    Dir.mktmpdir do |dir|
+      calls = []
+      now = 0.0
+      rclone = lambda do |spec|
+        calls << spec.argv
+        now += 400 if spec.argv.include?('--include')
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                           'BACKUP_SCHEDULE_SECONDS' => '3600')
+
+      app.stub(:monotonic_now, -> { now }) { app.backup }
+
+      assert_equal 4, r2_listed_paths(calls).size
+      assert_equal %w[--max-duration 200s], r2_sync_calls(calls).first[4, 2]
+    end
+  end
+
+  def test_backup_stops_the_r2_mirror_when_the_checks_use_up_the_sync_limit
+    { 1000 => 2, 700 => 3 }.each do |seconds, listed|
+      Dir.mktmpdir do |dir|
+        calls = []
+        now = 0.0
+        rclone = lambda do |spec|
+          calls << spec.argv
+          now += seconds if spec.argv.include?('--include')
+          ''
+        end
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                             'BACKUP_SCHEDULE_SECONDS' => '3600')
+
+        error = assert_raises(KamalBackup::ConfigurationError, seconds.to_s) do
+          app.stub(:monotonic_now, -> { now }) { app.backup }
+        end
+
+        assert_match(/r2 checks used up the sync limit/, error.message)
+        assert_equal listed, r2_listed_paths(calls).size
+        assert_empty r2_sync_calls(calls)
+        assert File.file?(app.config.last_backup_path)
+      end
+    end
+  end
+
+  def test_backup_beside_a_repository_off_s3_records_before_naming_a_missing_restic_s3_secret
+    Dir.mktmpdir do |dir|
+      db = File.join(dir, 'app.sqlite3')
+      File.write(db, '')
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        restic:
+          s3:
+            access_key_id:
+              secret: BACKUP_AWS_ACCESS_KEY_ID
+            secret_access_key:
+              secret: BACKUP_AWS_SECRET_ACCESS_KEY
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          access_key_id:
+            secret: R2_ACCESS_KEY_ID
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          destination: my-backups/r2
+          region: eu-central-1
+      YAML
+      config = KamalBackup::Config.new(
+        env: base_env('RESTIC_REPOSITORY' => 'b2:my-backups:restic', 'SQLITE_DATABASE_PATH' => db, 'BACKUP_PATHS' => dir,
+                      'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'), 'R2_ACCESS_KEY_ID' => 'r2-id',
+                      'R2_SECRET_ACCESS_KEY' => 'r2-secret'),
+        config_paths: [path], load_project_defaults: false
+      )
+      calls = []
+      app = KamalBackup::App.new(config: config, restic: FakeRestic.new, database: FakeDatabase.new,
+                                 rclone: ->(spec) { calls << spec })
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, BACKUP_AWS_SECRET_ACCESS_KEY', error.message
+      assert_empty calls
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_requires_r2_credentials_from_the_config_or_the_env
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                           ->(spec) { calls << spec }, 'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' => nil)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_match(/r2 sync requires RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID/, error.message)
+      assert_empty calls
+    end
+  end
+
+  def test_validate_checks_the_r2_destination_without_syncing
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/restic',
+                           fake_rclone(calls, 'my-backups/restic' => ['config', "keys/#{RESTIC_KEY_ID}"]))
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.validate }
+
+      assert_match(/overlaps the restic repository/, error.message)
+      assert r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2',
+                            fake_rclone(calls)).validate
+      assert_empty r2_sync_calls(calls)
+      refute(calls.any? { |argv| argv.include?('config') && !argv.include?('/config') })
+    end
+  end
+
+  def test_backup_validates_an_r2_destination_set_in_the_environment
+    %w[kamalbackups3:my-backups kamalbackups3:my-backups/ kamalbackups3:my-backups/../x other:my-backups/r2].each do |destination|
+      Dir.mktmpdir do |dir|
+        calls = []
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/elsewhere/restic', destination, ->(spec) { calls << spec })
+
+        error = assert_raises(KamalBackup::ConfigurationError, destination) { app.backup }
+
+        assert_match(%r{R2_SYNC_DESTINATION must be kamalbackups3:bucket/prefix}, error.message)
+        assert_empty calls
+      end
+    end
+  end
+
+  def test_backup_names_a_missing_r2_secret_before_running_rclone
+    Dir.mktmpdir do |dir|
+      db = File.join(dir, 'app.sqlite3')
+      File.write(db, '')
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          access_key_id:
+            secret: R2_ACCESS_KEY_ID
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          destination: my-backups/r2
+          region: eu-central-1
+      YAML
+      config = KamalBackup::Config.new(
+        env: base_env('SQLITE_DATABASE_PATH' => db, 'BACKUP_PATHS' => dir,
+                      'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'), 'R2_SECRET_ACCESS_KEY' => 'r2-secret'),
+        config_paths: [path], load_project_defaults: false
+      )
+      calls = []
+      app = KamalBackup::App.new(config: config, restic: FakeRestic.new, database: FakeDatabase.new,
+                                 rclone: ->(spec) { calls << spec })
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_equal 'r2 requires missing secret R2_ACCESS_KEY_ID', error.message
+      assert_empty calls
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_syncs_r2_next_to_the_restic_repository
+    Dir.mktmpdir do |dir|
+      calls = []
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2-production',
+                           fake_rclone(calls, 'my-backups/restic' => ['config', "keys/#{RESTIC_KEY_ID}"]))
+
+      app.backup
+
+      assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
   def test_backup_skips_when_last_backup_is_not_due
     Dir.mktmpdir do |dir|
       db = File.join(dir, 'app.sqlite3')
@@ -474,6 +904,98 @@ class AppTest < Minitest::Test
 
       assert_equal 1, restic.prune_calls
       assert_equal "pruned\n", result.first.stdout
+    end
+  end
+
+  def test_prune_does_not_require_restic_s3_secrets
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        restic:
+          s3:
+            access_key_id:
+              secret: BACKUP_AWS_ACCESS_KEY_ID
+            secret_access_key:
+              secret: BACKUP_AWS_SECRET_ACCESS_KEY
+      YAML
+      config = KamalBackup::Config.new(
+        env: base_env('DATABASE_ADAPTER' => 'sqlite', 'SQLITE_DATABASE_PATH' => File.join(dir, 'app.sqlite3'),
+                      'BACKUP_PATHS' => dir, 'RESTIC_REPOSITORY' => 's3:s3.amazonaws.com/my-backups/restic'),
+        config_paths: [path], load_project_defaults: false
+      )
+      restic = FakeRestic.new
+      app = KamalBackup::App.new(config: config, restic: restic, database: FakeDatabase.new)
+
+      app.prune
+
+      assert_equal 1, restic.prune_calls
+    end
+  end
+
+  def test_disabled_backup_does_not_require_restic_s3_secrets
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        restic:
+          s3:
+            access_key_id:
+              secret: BACKUP_AWS_ACCESS_KEY_ID
+            secret_access_key:
+              secret: BACKUP_AWS_SECRET_ACCESS_KEY
+      YAML
+      db = File.join(dir, 'app.sqlite3')
+      File.write(db, '')
+      config = KamalBackup::Config.new(
+        env: base_env('DATABASE_ADAPTER' => 'sqlite', 'SQLITE_DATABASE_PATH' => db, 'BACKUP_PATHS' => dir,
+                      'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'), 'BACKUP_ENABLED' => 'false',
+                      'RESTIC_REPOSITORY' => 's3:s3.amazonaws.com/my-backups/restic'),
+        config_paths: [path], load_project_defaults: false
+      )
+      app = KamalBackup::App.new(config: config, restic: FakeRestic.new, database: FakeDatabase.new)
+
+      assert_equal 'disabled', app.backup.fetch(:reason)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+      assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, BACKUP_AWS_SECRET_ACCESS_KEY',
+                   error.message
+    end
+  end
+
+  def test_validate_on_a_disabled_accessory_does_not_require_restic_s3_or_r2_secrets
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'kamal-backup.yml')
+      File.write(path, <<~YAML)
+        restic:
+          s3:
+            access_key_id:
+              secret: BACKUP_AWS_ACCESS_KEY_ID
+            secret_access_key:
+              secret: BACKUP_AWS_SECRET_ACCESS_KEY
+        r2:
+          endpoint: https://account.r2.cloudflarestorage.com
+          bucket: production
+          access_key_id:
+            secret: R2_ACCESS_KEY_ID
+          secret_access_key:
+            secret: R2_SECRET_ACCESS_KEY
+          destination: my-backups/r2
+          region: eu-central-1
+      YAML
+      db = File.join(dir, 'app.sqlite3')
+      File.write(db, '')
+      env = base_env('DATABASE_ADAPTER' => 'sqlite', 'SQLITE_DATABASE_PATH' => db, 'BACKUP_PATHS' => dir,
+                     'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'),
+                     'RESTIC_REPOSITORY' => 's3:s3.amazonaws.com/my-backups/restic')
+      app = lambda do |extra|
+        config = KamalBackup::Config.new(env: env.merge(extra), config_paths: [path], load_project_defaults: false)
+        KamalBackup::App.new(config: config, restic: FakeRestic.new, database: FakeDatabase.new)
+      end
+
+      assert app.call('BACKUP_ENABLED' => 'false').validate
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.call({}).validate }
+      assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, BACKUP_AWS_SECRET_ACCESS_KEY',
+                   error.message
     end
   end
 
@@ -1522,5 +2044,41 @@ class AppTest < Minitest::Test
     ].map do |short_id, tags, time|
       { 'id' => "#{short_id}-full", 'short_id' => short_id, 'hostname' => 'demo-backup', 'tags' => tags, 'time' => time }
     end
+  end
+
+  def r2_overlap_app(dir, repository, destination, rclone, extra_env = {})
+    db = File.join(dir, 'app.sqlite3')
+    File.write(db, '')
+    env = base_env(
+      'RESTIC_REPOSITORY' => repository,
+      'SQLITE_DATABASE_PATH' => db,
+      'BACKUP_PATHS' => dir,
+      'KAMAL_BACKUP_STATE_DIR' => File.join(dir, 'state'),
+      'R2_SYNC_SOURCE' => 'kamalbackupr2:production',
+      'R2_SYNC_DESTINATION' => destination,
+      'RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID' => 'r2-id',
+      'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' => 'r2-secret'
+    ).merge(extra_env).compact
+    KamalBackup::App.new(
+      env: env,
+      restic: FakeRestic.new,
+      database: FakeDatabase.new,
+      rclone: rclone
+    )
+  end
+
+  def fake_rclone(calls, listings = {})
+    lambda do |spec|
+      calls << spec.argv
+      listings.fetch(spec.argv.last.delete_prefix('kamalbackups3:'), []).join("\n") if spec.argv[1] == 'lsf'
+    end
+  end
+
+  def r2_sync_calls(calls)
+    calls.reject { |argv| argv[1] == 'lsf' }
+  end
+
+  def r2_listed_paths(calls)
+    calls.select { |argv| argv[1] == 'lsf' && argv.include?('--include') }.map(&:last)
   end
 end

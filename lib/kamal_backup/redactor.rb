@@ -2,8 +2,8 @@
 
 module KamalBackup
   class Redactor
-    SECRET_KEY_PATTERN = /(?:pass|password|secret|token|key|credential|authorization)|(?:\A|_)pwd(?:\z|_)/i
-    SENSITIVE_KEY_PATTERN = /(?:pass|password|secret|token|key|credential|authorization)|(?:\A|_)pwd(?:\z|_)|\A(?:user|username|pguser|.*_user|.*_username)\z/i
+    SECRET_KEY_PATTERN = /(?:pass|password|secret|token|key|credential|authorization)|(?:\A|_)(?:pwd|sas)(?:\z|_)/i
+    SENSITIVE_KEY_PATTERN = Regexp.union(SECRET_KEY_PATTERN, /\A(?:user|username|pguser|.*_user|.*_username)\z/i)
     REDACTED = '[REDACTED]'
 
     def initialize(secret_values: [], env: ENV)
@@ -54,7 +54,7 @@ module KamalBackup
         "#{::Regexp.last_match(1)}#{REDACTED}@"
       end
 
-      redacted.gsub(/([?&](?:password|token|secret|key|access_key_id|secret_access_key)=)[^&\s]+/i) do
+      redacted.gsub(/([?&](?:password|token|secret|key|access_key_id|secret_access_key|sig)=)[^&\s]+/i) do
         "#{::Regexp.last_match(1)}#{REDACTED}"
       end
     end

@@ -682,7 +682,7 @@ module KamalBackup
     def refuse_to_empty_the_mirror!(source, deadline)
       r2_time_left!(deadline)
       destination = config.required_value('R2_SYNC_DESTINATION')
-      return if r2_any_object?(source) || !r2_any_object?(destination)
+      return if r2_any_object?(source, deadline) || !r2_any_object?(destination, deadline)
 
       raise ConfigurationError,
             "r2 bucket #{source.delete_prefix('kamalbackupr2:')} lists no objects but the mirror at " \
@@ -690,11 +690,13 @@ module KamalBackup
             'or empty the mirror yourself if R2 is empty on purpose'
     end
 
-    def r2_any_object?(remote)
-      spec = CommandSpec.new(argv: ['rclone', 'lsf', '-R', '--files-only', remote], env: Restic.environment_for(config))
+    def r2_any_object?(remote, deadline)
+      spec = CommandSpec.new(argv: ['rclone', 'lsf', '-R', '--files-only', remote], env: r2_command_env)
       return !@rclone.call(spec).to_s.strip.empty? if @rclone
 
-      !Command.first_line(spec, redactor: redactor).nil?
+      !Command.first_line(spec, redactor: redactor, seconds: deadline - monotonic_now).nil?
+    rescue CommandTimeout
+      raise r2_out_of_time
     rescue CommandError => e
       return false if e.status == RCLONE_DIRECTORY_NOT_FOUND
 
@@ -738,7 +740,7 @@ module KamalBackup
       r2_time_left!(deadline)
       includes = filters.flat_map { |filter| ['--include', filter] }
       depth = filters == RESTIC_FOLDER_FILTERS ? ['--max-depth', '2'] : []
-      result = r2_rclone(['lsf', '-R', '--files-only', *depth, *includes, remote], log: false)
+      result = r2_rclone(['lsf', '-R', '--files-only', *depth, *includes, remote], log: false, deadline: deadline)
       output = result.respond_to?(:stdout) ? result.stdout : result
       output.is_a?(String) ? output.lines.map(&:strip).reject(&:empty?) : []
     rescue CommandError => e
@@ -748,20 +750,30 @@ module KamalBackup
     end
 
     def r2_time_left!(deadline)
-      return if deadline.nil? || monotonic_now < deadline
+      raise r2_out_of_time if deadline && monotonic_now >= deadline
+    end
 
-      raise ConfigurationError,
-            'r2 checks used up the sync limit, half the backup schedule, so the mirror did not sync; ' \
-            'set a longer backup.schedule'
+    def r2_out_of_time
+      ConfigurationError.new('r2 checks used up the sync limit, half the backup schedule, so the mirror did not sync; ' \
+                             'set a longer backup.schedule')
     end
 
     def monotonic_now
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
-    def r2_rclone(args, log: true)
-      spec = CommandSpec.new(argv: ['rclone', *args], env: Restic.environment_for(config))
-      @rclone ? @rclone.call(spec) : Command.capture(spec, redactor: redactor, log: log)
+    def r2_command_env
+      Restic.environment_for(config).select { |key, _| key.start_with?('RCLONE_', 'AWS_') }
+    end
+
+    def r2_rclone(args, log: true, deadline: nil)
+      spec = CommandSpec.new(argv: ['rclone', *args], env: r2_command_env)
+      return @rclone.call(spec) if @rclone
+      return Command.capture(spec, redactor: redactor, log: log) unless deadline
+
+      Command.capture_within(spec, redactor: redactor, seconds: deadline - monotonic_now)
+    rescue CommandTimeout
+      raise r2_out_of_time
     end
 
     def restic

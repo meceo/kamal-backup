@@ -3,6 +3,7 @@
 module KamalBackup
   class Error < StandardError; end
   class ConfigurationError < Error; end
+  class CommandTimeout < Error; end
 
   class CommandError < Error
     attr_reader :command, :status, :stdout, :stderr

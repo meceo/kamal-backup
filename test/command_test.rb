@@ -54,6 +54,18 @@ class CommandTest < Minitest::Test
     assert_equal 3, error.status
   end
 
+  def test_capture_within_returns_output_or_stops_the_command_at_the_limit
+    redactor = KamalBackup::Redactor.new(env: {})
+    spec = KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', "print 'ok'"])
+    assert_equal 'ok', KamalBackup::Command.capture_within(spec, redactor: redactor, seconds: 30).stdout
+
+    slow = KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', 'sleep 30'])
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(KamalBackup::CommandTimeout) { KamalBackup::Command.capture_within(slow, redactor: redactor, seconds: 0.2) }
+    assert_raises(KamalBackup::CommandTimeout) { KamalBackup::Command.first_line(slow, redactor: redactor, seconds: 0.2) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
+  end
+
   def test_capture_pty_streams_redacted_output
     out = StringIO.new
     redactor = KamalBackup::Redactor.new(env: { 'RESTIC_PASSWORD' => 'supersecret123' })

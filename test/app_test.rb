@@ -208,8 +208,10 @@ class AppTest < Minitest::Test
   def test_backup_syncs_r2_after_recording_the_restic_backup
     Dir.mktmpdir do |dir|
       calls = []
+      envs = []
       rclone = lambda do |spec|
         calls << spec.argv
+        envs << spec.env
         raise KamalBackup::CommandError.new('rclone failed', command: spec) unless spec.argv[1] == 'lsf'
 
         ''
@@ -221,6 +223,7 @@ class AppTest < Minitest::Test
       assert_equal [%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2 --max-duration 43200s
                        --retries 1 --update --use-server-modtime]],
                    r2_sync_calls(calls)
+      assert(envs.all? { |env| env.keys.all? { |key| key.start_with?('RCLONE_', 'AWS_') } })
       assert File.file?(app.config.last_backup_path)
     end
   end
@@ -477,6 +480,25 @@ class AppTest < Minitest::Test
 
       assert_equal 4, r2_listed_paths(calls).size
       assert_equal %w[--max-duration 200s], r2_sync_calls(calls).first[4, 2]
+    end
+  end
+
+  def test_backup_stops_the_r2_mirror_when_a_listing_runs_past_the_sync_limit
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = lambda do |spec|
+        calls << spec.argv
+        raise KamalBackup::CommandTimeout, 'rclone did not finish' if spec.argv.include?('--include')
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
+
+      assert_match(/r2 checks used up the sync limit/, error.message)
+      assert_empty r2_sync_calls(calls)
+      assert File.file?(app.config.last_backup_path)
     end
   end
 

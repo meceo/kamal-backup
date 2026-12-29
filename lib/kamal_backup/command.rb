@@ -74,26 +74,35 @@ module KamalBackup
         raise command_not_found(spec, e)
       end
 
-      def first_line(spec, redactor:)
+      def first_line(spec, redactor:, seconds: nil)
         Open3.popen3(spec.env, *spec.argv) do |stdin, stdout, stderr, wait_thread|
           stdin.close
-          stderr_reader = Thread.new { stderr.read }
-          line = stdout.gets
-          if line
-            begin
-              Process.kill('TERM', wait_thread.pid)
-            rescue Errno::ESRCH
-              nil
-            end
-            wait_thread.join
-            stderr_reader.join
+          readers = [Thread.new { stdout.gets }, Thread.new { stderr.read }]
+          time_out(spec, wait_thread, readers, seconds) unless readers.first.join(seconds && [seconds, 0].max)
+          if (line = readers.first.value)
+            stop(wait_thread, readers)
             return line
           end
 
           status = wait_thread.value
-          raise command_failure(spec, status.exitstatus, '', stderr_reader.value, redactor) unless status.success?
+          raise command_failure(spec, status.exitstatus, '', readers.last.value, redactor) unless status.success?
 
           nil
+        end
+      rescue Errno::ENOENT => e
+        raise command_not_found(spec, e)
+      end
+
+      def capture_within(spec, redactor:, seconds:)
+        Open3.popen3(spec.env, *spec.argv) do |stdin, stdout, stderr, wait_thread|
+          stdin.close
+          readers = [Thread.new { stdout.read }, Thread.new { stderr.read }]
+          time_out(spec, wait_thread, readers, seconds) unless wait_thread.join([seconds, 0].max)
+          stdout_text, stderr_text = readers.map(&:value)
+          status = wait_thread.value
+          raise command_failure(spec, status.exitstatus, stdout_text, stderr_text, redactor) unless status.success?
+
+          CommandResult.new(stdout: stdout_text, stderr: stderr_text, status: status.exitstatus, streamed: false)
         end
       rescue Errno::ENOENT => e
         raise command_not_found(spec, e)
@@ -149,6 +158,21 @@ module KamalBackup
       end
 
       private
+
+      def stop(wait_thread, readers)
+        begin
+          Process.kill('TERM', wait_thread.pid)
+        rescue Errno::ESRCH
+          nil
+        end
+        wait_thread.join
+        readers.each(&:join)
+      end
+
+      def time_out(spec, wait_thread, readers, seconds)
+        stop(wait_thread, readers)
+        raise CommandTimeout, "#{spec.argv.first} did not finish within #{seconds.ceil}s"
+      end
 
       def tee_stream(io, redactor, buffer, chunk)
         buffer << chunk

@@ -297,11 +297,13 @@ example after a typo in `bucket`. If R2 is empty on purpose, empty the mirror pr
 syncing, and skips the full listings. Run from your machine, it checks that the `r2` secrets are set.
 
 A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and the checks before it count toward
-that limit. Once the checks pass it, the mirror stops without syncing and the backup command reports it. A listing
-that has already started runs to the end, so on the first sync choose a `backup.schedule` long enough to list both buckets. The scheduler waits a full
-`backup.schedule` after each backup and its sync finish, so a slow or stalled sync postpones the next database backup
-by that limit, plus any listing still running when it ran out: with `1d`, backups are about 36 hours apart while a long sync runs. When it stops at that
-limit, it deletes nothing, the backup command reports the stop, and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.
+that limit. When the checks reach it, including a listing still running, the mirror stops without syncing and the
+backup command reports it. rclone also lists a folder in both buckets before it copies from it, and Active Storage
+keeps every object in one folder, so choose a `backup.schedule` whose half is long enough to list both buckets, or
+the mirror never copies anything. The scheduler counts `backup.schedule` from the start of each backup, so a long sync
+does not postpone the next database backup: with `1d`, backups stay 24 hours apart, and a backup that runs longer
+waits for the next slot. When the sync stops at its limit, it deletes nothing, the backup command reports the stop,
+and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.
 rclone does not retry a failed sync within the same backup, so a retry never extends that limit: the next backup
 retries instead. An object that takes longer than the limit to copy starts over each time and is never mirrored, and
 nothing is deleted until a sync finishes, so choose a `backup.schedule` at least twice as long as the

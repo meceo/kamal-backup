@@ -29,8 +29,8 @@ module KamalBackup
       sleep_interruptibly(@config.backup_start_delay_seconds)
 
       until @stop
-        started_at = Time.now.utc
-        log("backup started at #{started_at.iso8601}")
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        log("backup started at #{Time.now.utc.iso8601}")
         begin
           @backup_block.call
           log("backup completed at #{Time.now.utc.iso8601}")
@@ -38,7 +38,7 @@ module KamalBackup
           warn("ERROR [kamal-backup] backup failed at #{Time.now.utc.iso8601}: #{e.class}: #{e.message}")
         end
 
-        sleep_interruptibly(@config.backup_schedule_seconds)
+        sleep_interruptibly(seconds_until_next_backup(started))
       end
 
       log("scheduler stopped at #{Time.now.utc.iso8601}")
@@ -52,6 +52,14 @@ module KamalBackup
       rescue ArgumentError
         nil
       end
+    end
+
+    def seconds_until_next_backup(started)
+      schedule = @config.backup_schedule_seconds
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      return schedule - elapsed if elapsed < schedule || !schedule.positive?
+
+      schedule - (elapsed % schedule)
     end
 
     def idle_until_stopped

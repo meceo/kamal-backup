@@ -83,6 +83,38 @@ class SchedulerTest < Minitest::Test
     assert_includes out, 'scheduler stopped at'
   end
 
+  def test_run_counts_the_schedule_from_the_start_of_each_backup
+    sleeps = []
+    scheduler = nil
+    scheduler = KamalBackup::Scheduler.new(config(schedule: 60)) do
+      sleep 0.3
+      scheduler.instance_variable_set(:@stop, true)
+    end
+
+    scheduler.stub(:sleep_interruptibly, ->(seconds) { sleeps << seconds }) do
+      with_restored_traps { capture_io { Timeout.timeout(10) { scheduler.run } } }
+    end
+
+    assert_operator sleeps.last, :<=, 59.7
+    assert_operator sleeps.last, :>, 50
+  end
+
+  def test_run_waits_for_the_next_slot_after_a_backup_that_runs_past_the_schedule
+    sleeps = []
+    scheduler = nil
+    scheduler = KamalBackup::Scheduler.new(config(schedule: 1)) do
+      sleep 1.3
+      scheduler.instance_variable_set(:@stop, true)
+    end
+
+    scheduler.stub(:sleep_interruptibly, ->(seconds) { sleeps << seconds }) do
+      with_restored_traps { capture_io { Timeout.timeout(10) { scheduler.run } } }
+    end
+
+    assert_operator sleeps.last, :>, 0
+    assert_operator sleeps.last, :<=, 0.7
+  end
+
   def test_install_signal_handlers_tolerates_unsupported_signals
     scheduler = KamalBackup::Scheduler.new(config) { nil }
 

@@ -28,6 +28,14 @@ class RedactorTest < Minitest::Test
     assert_includes value, 'secret_access_key=[REDACTED]'
   end
 
+  def test_redacts_sas_tokens
+    redactor = KamalBackup::Redactor.new(env: {})
+
+    assert_equal '[REDACTED]', redactor.redact_value('AZURE_ACCOUNT_SAS', 'sv=2024&sig=abcdef123')
+    assert_equal '[REDACTED]', redactor.redact_value('RCLONE_CONFIG_X_SAS_URL', 'https://a.blob.core.windows.net/c?sv=2024&sig=abc')
+    assert_includes redactor.redact_string('https://a.blob.core.windows.net/c?sv=2024&sig=zzzz9999'), 'sig=[REDACTED]'
+  end
+
   def test_redacts_known_env_secret_values
     redactor = KamalBackup::Redactor.new(env: { 'RESTIC_PASSWORD' => 'super-secret' })
 

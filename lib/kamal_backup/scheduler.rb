@@ -57,7 +57,7 @@ module KamalBackup
     def seconds_until_next_backup(started)
       schedule = @config.backup_schedule_seconds
       elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-      return schedule - elapsed if elapsed < schedule || !schedule.positive?
+      return schedule - elapsed unless schedule.positive?
 
       schedule - (elapsed % schedule)
     end

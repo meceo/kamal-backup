@@ -52,6 +52,7 @@ class CommandTest < Minitest::Test
                                       redactor: redactor)
     end
     assert_equal 3, error.status
+    assert_includes error.stderr, 'bad'
   end
 
   def test_capture_within_returns_output_or_stops_the_command_at_the_limit
@@ -63,6 +64,22 @@ class CommandTest < Minitest::Test
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     assert_raises(KamalBackup::CommandTimeout) { KamalBackup::Command.capture_within(slow, redactor: redactor, seconds: 0.2) }
     assert_raises(KamalBackup::CommandTimeout) { KamalBackup::Command.first_line(slow, redactor: redactor, seconds: 0.2) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
+
+    error = assert_raises(KamalBackup::CommandError) do
+      KamalBackup::Command.capture_within(KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', 'warn "bad"; exit 3']),
+                                          redactor: redactor, seconds: 30)
+    end
+    assert_equal 3, error.status
+    assert_includes error.stderr, 'bad'
+  end
+
+  def test_capture_within_kills_a_command_that_ignores_term
+    redactor = KamalBackup::Redactor.new(env: {})
+    stubborn = KamalBackup::CommandSpec.new(argv: [RbConfig.ruby, '-e', 'trap("TERM") {}; sleep 30'])
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(KamalBackup::CommandTimeout) { KamalBackup::Command.capture_within(stubborn, redactor: redactor, seconds: 0.5) }
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
   end
 

@@ -243,7 +243,8 @@ class AppTest < Minitest::Test
 
         error = assert_raises(KamalBackup::ConfigurationError, destination) { app.backup }
 
-        assert_equal "r2 destination overlaps the restic repository at #{found}; use separate prefixes", error.message
+        assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}r2 destination overlaps the restic repository at #{found}; use separate prefixes",
+                     error.message
         assert_empty r2_sync_calls(calls)
         assert File.file?(app.config.last_backup_path)
       end
@@ -276,8 +277,8 @@ class AppTest < Minitest::Test
 
         error = assert_raises(KamalBackup::ConfigurationError, found) { app.backup }
 
-        assert_equal "r2 bucket holds a restic repository at #{found}; the mirror does not copy restic repositories",
-                     error.message
+        assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}r2 bucket holds a restic repository at #{found}; " \
+                     'the mirror does not copy restic repositories', error.message
         assert_empty r2_sync_calls(calls)
         assert File.file?(app.config.last_backup_path)
       end
@@ -310,7 +311,7 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::CommandError) { app.backup }
 
-      assert_equal 'AccessDenied', error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}AccessDenied", error.message
       assert_empty r2_sync_calls(calls)
       assert File.file?(app.config.last_backup_path)
     end
@@ -331,7 +332,8 @@ class AppTest < Minitest::Test
       error = assert_raises(KamalBackup::CommandError) { app.backup }
 
       assert_equal %w[--max-duration 1800s --retries 1], r2_sync_calls(calls).first[4, 4]
-      assert_equal 'r2 sync stopped after 1800s, half the backup schedule; the next backup continues it', error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}rclone sync stopped at its 1800s limit, half the backup schedule less the checks " \
+                   'before it; the next backup tries again', error.message
       assert_equal 10, error.status
     end
   end
@@ -348,11 +350,28 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::CommandError) { app.backup }
 
-      assert_match(/\Ar2 sync failed \(1\) after the backup was recorded; last rclone output:\n/, error.message)
+      assert_match(/\Athe backup was recorded, but the r2 mirror failed: rclone sync failed \(1\); last rclone output:\n/,
+                   error.message)
       assert_includes error.message, 'object-5000:'
       assert_includes error.message, 'object-4981:'
       refute_includes error.message, 'object-4980:'
       assert_equal 1, error.status
+      assert File.file?(app.config.last_backup_path)
+    end
+  end
+
+  def test_backup_names_a_signal_that_stopped_the_r2_sync
+    Dir.mktmpdir do |dir|
+      rclone = lambda do |spec|
+        raise KamalBackup::CommandError.new('command failed', command: spec, status: nil) unless spec.argv[1] == 'lsf'
+
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+
+      error = assert_raises(KamalBackup::CommandError) { app.backup }
+
+      assert_includes error.message, 'r2 mirror failed: rclone sync was stopped by a signal'
       assert File.file?(app.config.last_backup_path)
     end
   end
@@ -392,13 +411,7 @@ class AppTest < Minitest::Test
     Dir.mktmpdir do |dir|
       calls = []
       below = []
-      rclone = lambda do |spec|
-        calls << spec.argv
-        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
-
-        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
-          .fetch(spec.argv.last, []).join("\n")
-      end
+      rclone = fake_tree_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below)
       r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
         .backup(force: true)
       below.replace(['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
@@ -407,8 +420,8 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
 
-      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
-                   error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}r2 destination overlaps the restic repository at my-backups/r2/restic; " \
+                   'use separate prefixes', error.message
       assert_empty r2_sync_calls(calls)
     end
   end
@@ -417,13 +430,7 @@ class AppTest < Minitest::Test
     Dir.mktmpdir do |dir|
       calls = []
       below = []
-      rclone = lambda do |spec|
-        calls << spec.argv
-        next unless spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
-
-        { 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below }
-          .fetch(spec.argv.last, []).join("\n")
-      end
+      rclone = fake_tree_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => below)
       repository_file = File.join(dir, 'restic-repository')
       File.write(repository_file, "s3:s3.amazonaws.com/my-backups/restic\n")
       file_env = { 'RESTIC_REPOSITORY' => nil, 'RESTIC_REPOSITORY_FILE' => repository_file }
@@ -435,8 +442,8 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
 
-      assert_equal 'r2 destination overlaps the restic repository at my-backups/r2/restic; use separate prefixes',
-                   error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}r2 destination overlaps the restic repository at my-backups/r2/restic; " \
+                   'use separate prefixes', error.message
       assert_empty r2_sync_calls(calls)
     end
   end
@@ -496,14 +503,14 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
 
-      assert_match(/r2 checks used up the sync limit/, error.message)
+      assert_match(/r2 checks ran past their time limit/, error.message)
       assert_empty r2_sync_calls(calls)
       assert File.file?(app.config.last_backup_path)
     end
   end
 
   def test_backup_stops_the_r2_mirror_when_the_checks_use_up_the_sync_limit
-    { 1000 => 2, 700 => 3 }.each do |seconds, listed|
+    { 2000 => 1, 1300 => 3 }.each do |seconds, listed|
       Dir.mktmpdir do |dir|
         calls = []
         now = 0.0
@@ -519,11 +526,38 @@ class AppTest < Minitest::Test
           app.stub(:monotonic_now, -> { now }) { app.backup }
         end
 
-        assert_match(/r2 checks used up the sync limit/, error.message)
+        assert_match(/r2 checks ran past their time limit/, error.message)
         assert_equal listed, r2_listed_paths(calls).size
         assert_empty r2_sync_calls(calls)
         assert File.file?(app.config.last_backup_path)
+        refute File.exist?(File.join(dir, 'state', 'r2_checked.json'))
       end
+    end
+  end
+
+  def test_backup_finishes_the_first_full_check_past_the_sync_limit_and_syncs_next_time
+    Dir.mktmpdir do |dir|
+      calls = []
+      now = 0.0
+      rclone = lambda do |spec|
+        calls << spec.argv
+        now += spec.argv.include?('--max-depth') ? 100 : 1700 if spec.argv.include?('--include')
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                           'BACKUP_SCHEDULE_SECONDS' => '3600')
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.stub(:monotonic_now, -> { now }) { app.backup } }
+
+      assert_match(/first full check of both buckets finished after the sync limit/, error.message)
+      assert_equal 4, r2_listed_paths(calls).size
+      assert_empty r2_sync_calls(calls)
+      calls.clear
+
+      app.stub(:monotonic_now, -> { now }) { app.backup(force: true) }
+
+      assert_equal 2, r2_listed_paths(calls).size
+      assert_equal %w[--max-duration 1600s], r2_sync_calls(calls).first[4, 2]
     end
   end
 
@@ -561,7 +595,8 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
 
-      assert_equal 'restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, BACKUP_AWS_SECRET_ACCESS_KEY', error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}restic.s3 requires missing secret BACKUP_AWS_ACCESS_KEY_ID, " \
+                   'BACKUP_AWS_SECRET_ACCESS_KEY', error.message
       assert_empty calls
       assert File.file?(app.config.last_backup_path)
     end
@@ -637,7 +672,7 @@ class AppTest < Minitest::Test
 
       error = assert_raises(KamalBackup::ConfigurationError) { app.backup }
 
-      assert_equal 'r2 requires missing secret R2_ACCESS_KEY_ID', error.message
+      assert_equal "#{KamalBackup::App::R2_MIRROR_FAILED}r2 requires missing secret R2_ACCESS_KEY_ID", error.message
       assert_empty calls
       assert File.file?(app.config.last_backup_path)
     end
@@ -652,6 +687,89 @@ class AppTest < Minitest::Test
       app.backup
 
       assert_equal 1, r2_sync_calls(calls).size
+    end
+  end
+
+  def test_backup_scans_the_whole_buckets_again_after_the_destination_moves
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_tree_rclone(calls, 'kamalbackupr2:production' => ['image.png'],
+                                       'kamalbackups3:my-backups/apps' => ['restic/config', "restic/keys/#{RESTIC_KEY_ID}"])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/elsewhere/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      calls.clear
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/elsewhere/restic', 'kamalbackups3:my-backups/apps', rclone)
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_match(%r{overlaps the restic repository at my-backups/apps/restic}, error.message)
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_validates_an_r2_source_set_in_the_environment
+    %w[kamalbackupr2: kamalbackupr2:production/uploads kamalbackups3:production].each do |source|
+      Dir.mktmpdir do |dir|
+        calls = []
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/elsewhere/restic', 'kamalbackups3:my-backups/r2',
+                             ->(spec) { calls << spec }, 'R2_SYNC_SOURCE' => source)
+
+        error = assert_raises(KamalBackup::ConfigurationError, source) { app.backup }
+
+        assert_match(/R2_SYNC_SOURCE must be kamalbackupr2:bucket/, error.message)
+        assert_empty calls
+      end
+    end
+  end
+
+  def test_backup_checks_r2_through_the_rclone_command
+    repository_below = { 'tree' => { 'kamalbackups3:my-backups/r2' => ['restic/config', "restic/keys/#{RESTIC_KEY_ID}"] } }
+    {
+      repository_below => [KamalBackup::ConfigurationError, %r{overlaps the restic repository at my-backups/r2/restic}],
+      { 'any' => { 'kamalbackups3:my-backups/r2' => ['image.png'] } } =>
+        [KamalBackup::ConfigurationError, /lists no objects but the mirror/],
+      { 'fail' => 'kamalbackups3:my-backups' } => [KamalBackup::CommandError, /AccessDenied/]
+    }.each do |scenario, (error_class, message)|
+      Dir.mktmpdir do |dir|
+        log = with_rclone_command(dir, scenario) do
+          error = assert_raises(error_class, message.source) { r2_command_app(dir).backup }
+          assert_match message, error.message
+        end
+
+        refute(log.any? { |line| line.start_with?('sync ') })
+        next unless scenario.equal?(repository_below)
+
+        assert_includes log, 'lsf -R --files-only --max-depth 2 --include /config --include /keys/* kamalbackups3:my-backups'
+        assert_includes log, 'lsf -R --files-only --include config --include keys/* kamalbackups3:my-backups/r2'
+      end
+    end
+  end
+
+  def test_backup_syncs_r2_through_the_rclone_command_and_redacts_its_output
+    Dir.mktmpdir do |dir|
+      scenario = { 'any' => { 'kamalbackupr2:production' => ['image.png'] } }
+      log = with_rclone_command(dir, scenario) { r2_command_app(dir).backup }
+      assert_equal(1, log.count { |line| line.start_with?('sync kamalbackupr2:production kamalbackups3:my-backups/r2 ') })
+
+      with_rclone_command(dir, scenario.merge('sync_exit' => 1)) do
+        error = assert_raises(KamalBackup::CommandError) { r2_command_app(dir).backup(force: true) }
+        assert_match(/rclone sync failed \(1\)/, error.message)
+        refute_includes error.message, 'r2-secret-value'
+      end
+    end
+  end
+
+  def test_backup_stops_a_hung_r2_listing_at_the_sync_limit
+    Dir.mktmpdir do |dir|
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      log = with_rclone_command(dir, 'sleep' => 30) do
+        error = assert_raises(KamalBackup::ConfigurationError) do
+          r2_command_app(dir, 'BACKUP_SCHEDULE_SECONDS' => '2').backup
+        end
+        assert_match(/r2 checks ran past their time limit/, error.message)
+      end
+
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
+      refute(log.any? { |line| line.start_with?('sync ') })
     end
   end
 
@@ -2089,10 +2207,48 @@ class AppTest < Minitest::Test
     )
   end
 
+  def r2_command_app(dir, extra_env = {})
+    r2_overlap_app(dir, 's3:s3.amazonaws.com/elsewhere/restic', 'kamalbackups3:my-backups/r2', nil,
+                   { 'RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY' => 'r2-secret-value' }.merge(extra_env))
+  end
+
+  def with_rclone_command(dir, scenario)
+    bin_dir = File.join(dir, 'bin')
+    log = File.join(dir, 'rclone.log')
+    FileUtils.mkdir_p(bin_dir)
+    File.write(File.join(bin_dir, 'rclone'), <<~RUBY)
+      #!#{RbConfig.ruby} --disable-gems
+      scenario = #{scenario.inspect}
+      File.open(#{log.inspect}, 'a') { |file| file.puts ARGV.join(' ') }
+      if ARGV.first == 'sync'
+        warn 'ERROR : r2-secret-value'
+        exit scenario.fetch('sync_exit', 0)
+      end
+      sleep scenario.fetch('sleep', 0)
+      abort 'AccessDenied' if scenario['fail'] == ARGV.last
+      kind = if ARGV.include?('--max-depth') then 'folder' elsif ARGV.include?('--include') then 'tree' else 'any' end
+      puts scenario.fetch(kind, {}).fetch(ARGV.last, [])
+    RUBY
+    FileUtils.chmod('+x', File.join(bin_dir, 'rclone'))
+    previous_path = ENV['PATH']
+    ENV['PATH'] = "#{bin_dir}#{File::PATH_SEPARATOR}#{previous_path}"
+    yield
+    File.exist?(log) ? File.readlines(log, chomp: true) : []
+  ensure
+    ENV['PATH'] = previous_path if previous_path
+  end
+
   def fake_rclone(calls, listings = {})
     lambda do |spec|
       calls << spec.argv
       listings.fetch(spec.argv.last.delete_prefix('kamalbackups3:'), []).join("\n") if spec.argv[1] == 'lsf'
+    end
+  end
+
+  def fake_tree_rclone(calls, listings)
+    lambda do |spec|
+      calls << spec.argv
+      listings.fetch(spec.argv.last, []).join("\n") if spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
     end
   end
 

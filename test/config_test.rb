@@ -830,6 +830,26 @@ class ConfigTest < Minitest::Test
     assert_match(/needs both destination_access_key_id and destination_secret_access_key/, error.message)
   end
 
+  def test_r2_section_treats_a_blank_destination_key_as_missing
+    error = assert_raises(KamalBackup::ConfigurationError) do
+      r2_config("destination: my-backups/r2\n  destination_access_key_id:\n  destination_secret_access_key:\n" \
+                "    secret: R2_SECRET_ACCESS_KEY\n")
+    end
+    assert_match(/needs both destination_access_key_id and destination_secret_access_key/, error.message)
+
+    config = r2_config("destination: my-backups/r2\n  destination_access_key_id:\n  destination_secret_access_key: ''\n")
+    assert_equal 'true', config.value('RCLONE_CONFIG_KAMALBACKUPS3_ENV_AUTH')
+  end
+
+  def test_r2_section_names_a_missing_destination_secret
+    config = r2_config("destination: my-backups/r2\n  destination_access_key_id:\n    secret: MIRROR_ID\n" \
+                       "  destination_secret_access_key:\n    secret: R2_SECRET_ACCESS_KEY\n")
+
+    error = assert_raises(KamalBackup::ConfigurationError) { config.validate_r2 }
+
+    assert_equal 'r2 requires missing secret MIRROR_ID', error.message
+  end
+
   private
 
   def r2_config(destination_line)

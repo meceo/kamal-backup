@@ -22,7 +22,7 @@ In the Rails app:
 
 ```ruby
 group :development do
-  gem "kamal-backup"
+  gem "kamal-backup", github: "meceo/kamal-backup", branch: "master"
 end
 ```
 {: data-title="Gemfile"}
@@ -78,7 +78,7 @@ Add a backup accessory to your Kamal deploy config:
 ```yaml
 accessories:
   backup:
-    image: ghcr.io/crmne/kamal-backup:latest
+    image: ghcr.io/meceo/kamal-backup:master
     host: chatwithwork.com
     files:
       - config/kamal-backup.yml:/app/config/kamal-backup.yml:ro

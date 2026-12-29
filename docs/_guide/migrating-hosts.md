@@ -63,9 +63,10 @@ bundle exec kamal-backup list
 Confirm the snapshot you are about to restore is the one you just took.
 
 With an [`r2` mirror](/configuration/#mirroring-a-cloudflare-r2-bucket-to-aws-s3), `backup --force` also runs the
-mirror after it records the snapshot, so it can take up to half of `backup.schedule` to return and exits non-zero
-when the mirror fails. Run `bundle exec kamal-backup list` from another terminal: once it shows the new snapshot,
-you can go on with the restore while the mirror finishes.
+mirror after it records the snapshot, so it can take up to half of `backup.schedule` longer to return and exits
+non-zero when the mirror fails. `bin/kamal accessory exec` prints the output only when the command ends, so when the
+accessory runs on one host, run `bundle exec kamal-backup backup --force` instead to follow it. Once it shows the `rclone sync` command, the backup is
+recorded and its pruning and checks are done, so you can go on with the restore while the mirror finishes.
 
 ### 3. Restore onto the new host
 

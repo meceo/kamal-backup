@@ -1,6 +1,6 @@
 accessories:
   backup:
-    image: ghcr.io/crmne/kamal-backup:latest
+    image: ghcr.io/meceo/kamal-backup:master
     host: chatwithwork.com
     files:
       - config/kamal-backup.yml:/app/config/kamal-backup.yml:ro

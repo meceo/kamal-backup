@@ -600,27 +600,39 @@ module KamalBackup
     end
 
     def sync_r2
-      limit = [config.backup_schedule_seconds / 2, 1].max
-      deadline = monotonic_now + limit
-      source = validate_r2_sync(deadline: deadline)
+      started = monotonic_now
+      deadline = started + [config.backup_schedule_seconds / 2, 1].max
+      source = validate_r2_sync(deadline: deadline, scan_deadline: started + config.backup_schedule_seconds)
       refuse_to_empty_the_mirror!(source, deadline)
-      r2_time_left!(deadline)
-      remaining = [(deadline - monotonic_now).ceil, 1].max
-      r2_rclone(['sync', source, config.required_value('R2_SYNC_DESTINATION'), '--max-duration', "#{remaining}s",
-                 '--retries', '1', '--update', '--use-server-modtime'])
-    rescue CommandError => e
-      raise unless e.command.respond_to?(:argv) && e.command.argv[1] == 'sync'
+      seconds = (deadline - monotonic_now).ceil
+      raise r2_out_of_time unless seconds.positive?
 
-      tail = e.stderr.lines.last(R2_SYNC_ERROR_LINES).join
-      message = if e.status == RCLONE_DURATION_EXCEEDED
-                  "r2 sync stopped after #{limit}s, half the backup schedule; the next backup continues it"
-                else
-                  "r2 sync failed (#{e.status}) after the backup was recorded; last rclone output:\n#{tail}"
-                end
-      raise CommandError.new(message, command: e.command, status: e.status, stdout: '', stderr: tail)
+      rclone_sync(source, seconds)
+    rescue CommandError => e
+      raise CommandError.new("#{R2_MIRROR_FAILED}#{e.message}",
+                             command: e.command, status: e.status, stdout: e.stdout, stderr: e.stderr)
+    rescue ConfigurationError => e
+      raise ConfigurationError, "#{R2_MIRROR_FAILED}#{e.message}"
     end
 
-    def validate_r2_sync(deadline: nil, full: true)
+    def rclone_sync(source, seconds)
+      r2_rclone(['sync', source, config.required_value('R2_SYNC_DESTINATION'), '--max-duration', "#{seconds}s",
+                 '--retries', '1', '--update', '--use-server-modtime'])
+    rescue CommandError => e
+      tail = e.stderr.lines.last(R2_SYNC_ERROR_LINES).join
+      reason = if e.status == RCLONE_DURATION_EXCEEDED
+                 "rclone sync stopped at its #{seconds}s limit, half the backup schedule less the checks before it; " \
+                   'the next backup tries again'
+               elsif e.status
+                 "rclone sync failed (#{e.status})"
+               else
+                 'rclone sync was stopped by a signal, for example when it ran out of memory'
+               end
+      output = tail.strip.empty? ? '' : "; last rclone output:\n#{tail}"
+      raise CommandError.new("#{reason}#{output}", command: e.command, status: e.status, stdout: '', stderr: tail)
+    end
+
+    def validate_r2_sync(deadline: nil, scan_deadline: deadline, full: true)
       config.validate_r2
       source = config.value('R2_SYNC_SOURCE')
       raise ConfigurationError, 'R2_SYNC_SOURCE must be kamalbackupr2:bucket' unless r2_source_valid?(source)
@@ -629,21 +641,23 @@ module KamalBackup
       (1..destination.size).each { |depth| r2_refuse_repository_in!(destination.first(depth).join('/'), RESTIC_FOLDER_FILTERS, deadline) }
       return source if !full || r2_checked?(source, destination)
 
-      if (root = r2_restic_repositories(source, RESTIC_TREE_FILTERS, deadline: deadline).first)
-        location = [source.delete_prefix('kamalbackupr2:'), root].reject { |part| part == '.' }.join('/')
+      if (location = r2_restic_repository(source, RESTIC_TREE_FILTERS, deadline: scan_deadline))
         raise ConfigurationError, "r2 bucket holds a restic repository at #{location}; the mirror does not copy restic repositories"
       end
-      r2_refuse_repository_in!(destination.join('/'), RESTIC_TREE_FILTERS, deadline)
+
+      r2_refuse_repository_in!(destination.join('/'), RESTIC_TREE_FILTERS, scan_deadline)
       record_r2_checked(source, destination)
+      if deadline && monotonic_now >= deadline
+        raise ConfigurationError, 'the first full check of both buckets finished after the sync limit, half the backup ' \
+                                  'schedule; the next backup syncs'
+      end
+
       source
     end
 
     def r2_refuse_repository_in!(path, filters, deadline)
-      root = r2_restic_repositories("kamalbackups3:#{path}", filters, deadline: deadline).first
-      return unless root
-
-      repository = root == '.' ? path : "#{path}/#{root}"
-      raise ConfigurationError, "r2 destination overlaps the restic repository at #{repository}; use separate prefixes"
+      repository = r2_restic_repository("kamalbackups3:#{path}", filters, deadline: deadline)
+      raise ConfigurationError, "r2 destination overlaps the restic repository at #{repository}; use separate prefixes" if repository
     end
 
     def r2_check_path
@@ -719,30 +733,28 @@ module KamalBackup
       segments
     end
 
+    R2_MIRROR_FAILED = 'the backup was recorded, but the r2 mirror failed: '
     RCLONE_DIRECTORY_NOT_FOUND = 3
     RCLONE_DURATION_EXCEEDED = 10
     R2_SYNC_ERROR_LINES = 20
     RESTIC_KEY_FILE = /\A[0-9a-f]{64}\z/
-    RESTIC_FOLDER_FILTERS = %w[/config /keys/*].freeze
-    RESTIC_TREE_FILTERS = %w[config keys/*].freeze
+    RESTIC_FOLDER_FILTERS = %w[--max-depth 2 --include /config --include /keys/*].freeze
+    RESTIC_TREE_FILTERS = %w[--include config --include keys/*].freeze
 
-    def r2_restic_repositories(remote, filters, deadline: nil)
-      names = r2_list(remote, filters, deadline: deadline)
+    def r2_restic_repository(remote, filters, deadline: nil)
+      path = remote.partition(':').last
+      names = r2_list(remote, filters, deadline: deadline).map { |name| "#{path}/#{name}" }
       configs = names.filter_map { |name| File.dirname(name) if File.basename(name) == 'config' }
       names.filter_map do |name|
         keys, id = File.split(name)
         root = File.dirname(keys)
         root if File.basename(keys) == 'keys' && id.match?(RESTIC_KEY_FILE) && configs.include?(root)
-      end.uniq
+      end.first
     end
 
     def r2_list(remote, filters, deadline: nil)
       r2_time_left!(deadline)
-      includes = filters.flat_map { |filter| ['--include', filter] }
-      depth = filters == RESTIC_FOLDER_FILTERS ? ['--max-depth', '2'] : []
-      result = r2_rclone(['lsf', '-R', '--files-only', *depth, *includes, remote], log: false, deadline: deadline)
-      output = result.respond_to?(:stdout) ? result.stdout : result
-      output.is_a?(String) ? output.lines.map(&:strip).reject(&:empty?) : []
+      r2_rclone(['lsf', '-R', '--files-only', *filters, remote], log: false, deadline: deadline).stdout.lines.map(&:strip).reject(&:empty?)
     rescue CommandError => e
       return [] if e.status == RCLONE_DIRECTORY_NOT_FOUND
 
@@ -754,7 +766,7 @@ module KamalBackup
     end
 
     def r2_out_of_time
-      ConfigurationError.new('r2 checks used up the sync limit, half the backup schedule, so the mirror did not sync; ' \
+      ConfigurationError.new('r2 checks ran past their time limit, so the mirror did not sync; ' \
                              'set a longer backup.schedule')
     end
 
@@ -768,7 +780,7 @@ module KamalBackup
 
     def r2_rclone(args, log: true, deadline: nil)
       spec = CommandSpec.new(argv: ['rclone', *args], env: r2_command_env)
-      return @rclone.call(spec) if @rclone
+      return CommandResult.new(stdout: @rclone.call(spec).to_s) if @rclone
       return Command.capture(spec, redactor: redactor, log: log) unless deadline
 
       Command.capture_within(spec, redactor: redactor, seconds: deadline - monotonic_now)

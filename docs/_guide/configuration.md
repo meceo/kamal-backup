@@ -118,7 +118,7 @@ Copy the accessory block printed by `init` into your Kamal deploy config, then m
 ```yaml
 accessories:
   backup:
-    image: ghcr.io/crmne/kamal-backup:latest
+    image: ghcr.io/meceo/kamal-backup:master
     host: chatwithwork.com
     files:
       - config/kamal-backup.yml:/app/config/kamal-backup.yml:ro
@@ -248,8 +248,8 @@ r2:
 Add `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to the accessory's Kamal secrets. The S3 side uses
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and `region` is the S3 bucket's region. `bucket` is the whole R2
 bucket's name, without a path. The sync runs after the restic backup is recorded, so a failed sync never loses that
-backup. The `r2` section needs version 1.2.0 or later, from the `ghcr.io/meceo/kamal-backup:master` image:
-`ghcr.io/crmne/kamal-backup` rejects it as an unknown key.
+backup. The `r2` section needs the `ghcr.io/meceo/kamal-backup:master` image: `ghcr.io/crmne/kamal-backup` rejects
+it as an unknown key, whatever its version.
 
 Take the local gem from the same fork, because the `kamal-backup` gem on RubyGems also rejects the `r2` section, and
 commands run from your machine stop when the local version does not match the accessory's:
@@ -259,7 +259,7 @@ gem "kamal-backup", github: "meceo/kamal-backup", branch: "master"
 ```
 {: data-title="Gemfile"}
 
-After the accessory pulls a newer `master` image, run `bundle update kamal-backup` so both stay on the same version.
+After the accessory pulls a newer `master` image, run `bundle update kamal-backup` so both run the same code.
 
 The mirror uses the same AWS credentials as restic. To give it its own, for example when the restic repository is not
 on AWS, add `destination_access_key_id` and `destination_secret_access_key` to `r2`, each as `{ secret: NAME }`.
@@ -282,7 +282,9 @@ take precedence over `restic.s3`.
 `destination` must be `bucket/prefix`. The sync deletes objects under that prefix that are not in R2, so keep the
 restic repository and other apps' mirrors in their own folders, such as `my-backups/restic` next to
 `my-backups/r2-production`. Before each sync, `kamal-backup` refuses to sync when a restic repository (a folder with a
-`config` file and a `keys/` folder) is in a folder above the destination or at it. On the first sync to a destination,
+`config` file and a `keys/` folder) is in a folder above the destination or at it. That check lists every object
+directly in each of those folders, so with a flat layout such as Active Storage's it lists the whole mirror before
+each sync. On the first sync to a destination,
 it also lists the whole destination and the whole R2 bucket, and refuses a restic repository anywhere below the
 destination or anywhere in R2, because the mirror does not copy restic repositories. It remembers that check in the
 state directory, so later syncs skip those full listings until `bucket`, `endpoint`, `destination` or
@@ -293,16 +295,22 @@ limits listing to the destination prefix with an `s3:prefix` condition makes eve
 The sync also stops when the R2 bucket lists no objects but the mirror has some, because it would empty the mirror, for
 example after a typo in `bucket`. If R2 is empty on purpose, empty the mirror prefix yourself.
 
-`kamal-backup validate` run inside the accessory checks the `r2` secrets and the folders above the destination without
-syncing, and skips the full listings. Run from your machine, it checks that the `r2` secrets are set.
+`kamal-backup validate` run inside the accessory checks the `r2` secrets and the folders above and at the destination
+without syncing, so with a flat layout it also lists the whole mirror. It skips the full listings and does not contact
+R2. Run from your machine, it checks that the `r2` secrets are set.
 
 A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and the checks before it count toward
 that limit. When the checks reach it, including a listing still running, the mirror stops without syncing and the
 backup command reports it. rclone also lists a folder in both buckets before it copies from it, and Active Storage
-keeps every object in one folder, so choose a `backup.schedule` whose half is long enough to list both buckets, or
-the mirror never copies anything. The scheduler counts `backup.schedule` from the start of each backup, so a long sync
-does not postpone the next database backup: with `1d`, backups stay 24 hours apart, and a backup that runs longer
-waits for the next slot. When the sync stops at its limit, it deletes nothing, the backup command reports the stop,
+keeps every object in one folder, so with that layout each sync lists the mirror twice and R2 once, and the first sync
+to a destination lists each of them once more. Those two full listings may run for the whole `backup.schedule`: when
+they finish after the sync limit, the backup command reports it and the next backup syncs. Choose a `backup.schedule`
+whose half is long enough for the listings of each sync, or the mirror never copies anything. The scheduler counts
+`backup.schedule` from the start of each backup, so a sync that stops at its limit does not postpone the next database
+backup as long as the restic backup before it takes less than half of `backup.schedule`: with `1d`, backups stay 24
+hours apart. A backup that runs past the next slot skips it and waits for the slot after, and so does a first sync
+whose full listings run that long, so no database backup is taken in that slot. When the sync stops at its limit, it
+deletes nothing, the backup command reports the stop,
 and the next backup continues the copy. The first sync of a large bucket can take more than one backup to finish.
 rclone does not retry a failed sync within the same backup, so a retry never extends that limit: the next backup
 retries instead. An object that takes longer than the limit to copy starts over each time and is never mirrored, and
@@ -314,11 +322,14 @@ is stopped or rebooted while a sync runs, an unfinished upload can leave its par
 but no listing shows them. Add a lifecycle rule to the destination bucket that aborts incomplete multipart uploads
 after a few days.
 
-If a `{ secret: NAME }` in `r2` or `restic.s3` is not set, a backup stops with an error that names it instead of
-running rclone or restic without credentials. When `restic.repository` is set and is neither `s3:` nor `rclone:`,
-restic does not use the `restic.s3` secrets, so the backup is still taken and recorded and only the mirror stops.
-Restores, other commands and an accessory with `backup.enabled: false` do not require the `restic.s3` secrets,
-so they can use AWS credentials from elsewhere, such as `~/.aws/credentials`. Enable versioning on the S3 bucket to
+If a `{ secret: NAME }` in `restic.s3` is not set, a backup stops with an error that names it before restic runs, and
+the scheduler does not start. When `restic.repository` is set and is neither `s3:` nor `rclone:`, restic does not use
+the `restic.s3` secrets, so a missing one does not stop the backup: it is taken and recorded, and the mirror then stops
+on that secret unless `r2` sets its own `destination_access_key_id` and `destination_secret_access_key`. If a `{ secret: NAME }`
+in `r2` is not set, the backup is also taken and recorded, and the mirror stops with an error that names it instead of
+running rclone without credentials. `backup`, `schedule` and `validate` require the `restic.s3` secrets when backups
+are enabled, and `backup --force` does even with `backup.enabled: false`. Restores and the other commands do not, so they can use AWS
+credentials from elsewhere, such as `~/.aws/credentials`. Enable versioning on the S3 bucket to
 keep deleted or overwritten objects.
 
 Each run compares the modification times rclone lists, without reading every object's metadata, so unchanged objects

@@ -302,10 +302,11 @@ module KamalBackup
 
     R2_KEYS = %w[RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPR2_SECRET_ACCESS_KEY].freeze
     R2_DESTINATION_KEYS = %w[RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY].freeze
+    RESTIC_S3_KEYS = %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY].freeze
 
     def validate_r2
       validate_secrets('r2', R2_KEYS + R2_DESTINATION_KEYS)
-      validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY]) if R2_DESTINATION_KEYS.none? { |key| value(key) }
+      validate_secrets('restic.s3', RESTIC_S3_KEYS) if R2_DESTINATION_KEYS.none? { |key| value(key) }
       R2_KEYS.each do |key|
         raise ConfigurationError, "r2 sync requires #{key}; set r2 access_key_id and secret_access_key" unless value(key)
       end
@@ -313,7 +314,7 @@ module KamalBackup
 
     def validate_backup(check_files: true, require_secrets: true)
       validate_restic(check_files: check_files)
-      validate_secrets('restic.s3', %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY]) if require_secrets && restic_repository_may_use_s3?
+      validate_secrets('restic.s3', RESTIC_S3_KEYS) if require_secrets && restic_repository_may_use_s3?
       validate_database_backup(check_files: check_files)
       validate_backup_paths(check_files: check_files)
     end

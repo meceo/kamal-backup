@@ -30,6 +30,8 @@ module KamalBackup
   CommandResult = Struct.new(:stdout, :stderr, :status, :streamed, keyword_init: true)
 
   class Command
+    STOP_GRACE_SECONDS = 2
+
     class << self
       attr_accessor :output
 
@@ -84,8 +86,9 @@ module KamalBackup
             return line
           end
 
+          stderr_text = readers.last.value
           status = wait_thread.value
-          raise command_failure(spec, status.exitstatus, '', readers.last.value, redactor) unless status.success?
+          raise command_failure(spec, status.exitstatus, '', stderr_text, redactor) unless status.success?
 
           nil
         end
@@ -160,13 +163,16 @@ module KamalBackup
       private
 
       def stop(wait_thread, readers)
-        begin
-          Process.kill('TERM', wait_thread.pid)
-        rescue Errno::ESRCH
-          nil
-        end
+        signal('TERM', wait_thread.pid)
+        signal('KILL', wait_thread.pid) unless wait_thread.join(STOP_GRACE_SECONDS)
         wait_thread.join
         readers.each(&:join)
+      end
+
+      def signal(name, pid)
+        Process.kill(name, pid)
+      rescue Errno::ESRCH
+        nil
       end
 
       def time_out(spec, wait_thread, readers, seconds)

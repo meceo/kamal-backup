@@ -330,7 +330,7 @@ module KamalBackup
       bucket = required_string(hash, 'bucket', context).strip
       raise ConfigurationError, "#{context} bucket must be a bucket name without a path" if bucket.include?('/')
 
-      own_keys = %w[destination_access_key_id destination_secret_access_key].count { |key| hash.key?(key) }
+      own_keys = %w[destination_access_key_id destination_secret_access_key].count { |key| !hash[key].to_s.strip.empty? }
       raise ConfigurationError, "#{context} needs both destination_access_key_id and destination_secret_access_key" if own_keys == 1
 
       {
@@ -347,19 +347,12 @@ module KamalBackup
         'RCLONE_CONFIG_KAMALBACKUPS3_NO_CHECK_BUCKET' => 'true',
         'RCLONE_CONFIG_KAMALBACKUPS3_REGION' => required_string(hash, 'region', context),
         'R2_SYNC_SOURCE' => "kamalbackupr2:#{bucket}",
-        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}"
-      }.merge(r2_destination_credentials(hash, context, own_keys)).compact
-    end
-
-    def r2_destination_credentials(hash, context, own_keys)
-      return {} if own_keys.zero?
-
-      {
+        'R2_SYNC_DESTINATION' => "kamalbackups3:#{destination.join('/')}",
         'RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID' =>
           resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_ACCESS_KEY_ID', hash['destination_access_key_id'], context),
         'RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY' =>
           resolve_credential('RCLONE_CONFIG_KAMALBACKUPS3_SECRET_ACCESS_KEY', hash['destination_secret_access_key'], context)
-      }
+      }.compact
     end
 
     def reject_unknown_keys!(hash, known, context)

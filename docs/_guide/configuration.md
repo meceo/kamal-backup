@@ -293,11 +293,18 @@ state directory, so later syncs skip those full listings until `bucket`, `endpoi
 limits listing to the destination prefix with an `s3:prefix` condition makes every sync stop with an access error.
 
 The sync also stops when the R2 bucket lists no objects but the mirror has some, because it would empty the mirror, for
-example after a typo in `bucket`. If R2 is empty on purpose, empty the mirror prefix yourself.
+example after a typo in `bucket`. If R2 is empty on purpose, empty the mirror prefix yourself. It stops as well when an
+earlier sync to the `destination`, to a folder below it or to the nearest folder above it came from another `bucket` or
+`endpoint` and that mirror still has objects, because the sync would replace them with another bucket's files. The
+state directory remembers which bucket each `destination` was last synced from. To mirror another bucket, give it its
+own `destination` outside the earlier ones, or delete `r2_checked.json` from the state directory if the change is on
+purpose, which forgets every earlier `destination`. This check needs the state directory on a volume, as in the
+accessory examples.
 
 `kamal-backup validate` run inside the accessory checks the `r2` secrets and the folders above and at the destination
-without syncing, so with a flat layout it also lists the whole mirror. It skips the full listings and does not contact
-R2. Run from your machine, it checks that the `r2` secrets are set.
+without syncing, so with a flat layout it also lists the whole mirror. Those listings stop at the sync limit below, half
+of `backup.schedule`. It also reports another `bucket` or `endpoint` for a mirror that has objects, skips the full
+listings and does not contact R2. Run from your machine, it checks that the `r2` secrets are set.
 
 A sync may run for at most half of `backup.schedule`, 12 hours with `1d`, and the checks before it count toward
 that limit. When the checks reach it, including a listing still running, the mirror stops without syncing and the

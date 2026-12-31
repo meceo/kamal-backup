@@ -54,7 +54,7 @@ module KamalBackup
 
     def validate(check_files: true)
       config.validate_backup(check_files: check_files, require_secrets: config.backup_enabled?)
-      validate_r2_sync(full: false) if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
+      validate_r2_sync(deadline: monotonic_now + r2_sync_seconds, full: false) if config.backup_enabled? && config.value('R2_SYNC_SOURCE')
       true
     end
 
@@ -601,12 +601,13 @@ module KamalBackup
 
     def sync_r2
       started = monotonic_now
-      deadline = started + [config.backup_schedule_seconds / 2, 1].max
+      deadline = started + r2_sync_seconds
       source = validate_r2_sync(deadline: deadline, scan_deadline: started + config.backup_schedule_seconds)
       refuse_to_empty_the_mirror!(source, deadline)
       seconds = (deadline - monotonic_now).ceil
       raise r2_out_of_time unless seconds.positive?
 
+      record_r2_mirror(source, r2_destination_segments)
       rclone_sync(source, seconds)
     rescue CommandError => e
       raise CommandError.new("#{R2_MIRROR_FAILED}#{e.message}",
@@ -638,6 +639,7 @@ module KamalBackup
       raise ConfigurationError, 'R2_SYNC_SOURCE must be kamalbackupr2:bucket' unless r2_source_valid?(source)
 
       destination = r2_destination_segments
+      refuse_another_source_for_the_mirror!(source, destination, deadline)
       (1..destination.size).each { |depth| r2_refuse_repository_in!(destination.first(depth).join('/'), RESTIC_FOLDER_FILTERS, deadline) }
       return source if !full || r2_checked?(source, destination)
 
@@ -681,16 +683,82 @@ module KamalBackup
     end
 
     def r2_checked?(source, destination)
-      JSON.parse(File.read(r2_check_path)) == r2_check_record(source, destination)
+      recorded = JSON.parse(File.read(r2_check_path))
+      recorded.is_a?(Hash) && recorded.except('mirrors') == r2_check_record(source, destination)
     rescue SystemCallError, JSON::ParserError
       false
     end
 
     def record_r2_checked(source, destination)
-      FileUtils.mkdir_p(config.state_dir)
-      File.write(r2_check_path, JSON.generate(r2_check_record(source, destination)))
+      write_r2_check_file(r2_check_record(source, destination), r2_recorded_mirrors)
     rescue SystemCallError
       nil
+    end
+
+    def record_r2_mirror(source, destination)
+      path = destination.join('/')
+      recorded = r2_recorded_mirrors
+      mirrors = recorded.reject { |other, _| r2_path_within?(other, path) }
+      mirrors[path] = { 'source' => source, 'endpoint' => config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT') }
+      file = r2_check_file
+      return if file.key?('mirrors') && mirrors == recorded
+
+      write_r2_check_file(file.except('mirrors'), mirrors)
+    end
+
+    def write_r2_check_file(record, mirrors)
+      FileUtils.mkdir_p(config.state_dir)
+      File.write(r2_check_path, JSON.generate(record.merge('mirrors' => mirrors)))
+    rescue SystemCallError
+      nil
+    end
+
+    def r2_check_file
+      recorded = JSON.parse(File.read(r2_check_path))
+      recorded.is_a?(Hash) ? recorded : {}
+    rescue SystemCallError, JSON::ParserError
+      {}
+    end
+
+    def r2_recorded_mirrors
+      file = r2_check_file
+      mirrors = file.fetch('mirrors') { r2_mirror_from_check(file) }
+      return {} unless mirrors.is_a?(Hash)
+
+      mirrors.select { |path, record| path.is_a?(String) && record.is_a?(Hash) }
+    end
+
+    def r2_mirror_from_check(file)
+      return {} unless file['destination'].is_a?(String) && file['source'].is_a?(String)
+
+      { file['destination'] => { 'source' => file['source'], 'endpoint' => file['endpoint'] } }
+    end
+
+    def refuse_another_source_for_the_mirror!(source, destination, deadline)
+      endpoint = config.value('RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT')
+      path = destination.join('/')
+      mirrors = r2_recorded_mirrors
+      enclosing = mirrors.keys.select { |other| r2_path_within?(path, other) }.max_by { |other| other.split('/').size }
+      mirror, recorded = mirrors.find do |other, record|
+        (other == enclosing || r2_path_within?(other, path)) && record.values_at('source', 'endpoint') != [source, endpoint] &&
+          r2_any_object?("kamalbackups3:#{other}", deadline)
+      end
+      return unless mirror
+
+      target = mirror == path ? '' : " into #{path}"
+      raise ConfigurationError,
+            "the mirror at #{mirror} holds r2 bucket #{r2_source_name(recorded['source'], recorded['endpoint'])}, " \
+            "so a sync from #{r2_source_name(source, endpoint)}#{target} would replace its files; check r2.bucket, " \
+            "r2.endpoint and r2.destination, or delete #{r2_check_path} if the change is on purpose"
+    end
+
+    def r2_path_within?(path, root)
+      root_segments = root.split('/')
+      path.split('/').first(root_segments.size) == root_segments
+    end
+
+    def r2_source_name(source, endpoint)
+      [source.to_s.delete_prefix('kamalbackupr2:'), endpoint].compact.join(' at ')
     end
 
     def refuse_to_empty_the_mirror!(source, deadline)
@@ -708,7 +776,7 @@ module KamalBackup
       spec = CommandSpec.new(argv: ['rclone', 'lsf', '-R', '--files-only', remote], env: r2_command_env)
       return !@rclone.call(spec).to_s.strip.empty? if @rclone
 
-      !Command.first_line(spec, redactor: redactor, seconds: deadline - monotonic_now).nil?
+      !Command.first_line(spec, redactor: redactor, seconds: deadline && (deadline - monotonic_now)).nil?
     rescue CommandTimeout
       raise r2_out_of_time
     rescue CommandError => e
@@ -761,13 +829,16 @@ module KamalBackup
       raise
     end
 
+    def r2_sync_seconds
+      [config.backup_schedule_seconds / 2, 1].max
+    end
+
     def r2_time_left!(deadline)
       raise r2_out_of_time if deadline && monotonic_now >= deadline
     end
 
     def r2_out_of_time
-      ConfigurationError.new('r2 checks ran past their time limit, so the mirror did not sync; ' \
-                             'set a longer backup.schedule')
+      ConfigurationError.new('r2 checks ran past their time limit, half the backup schedule; set a longer backup.schedule')
     end
 
     def monotonic_now

@@ -667,6 +667,31 @@ class CLITest < Minitest::Test
     assert_equal "ok\n", out
   end
 
+  def test_validate_with_destination_names_missing_r2_credentials
+    fake_bridge = Object.new
+    fake_bridge.define_singleton_method(:accessory_name) { |**| 'backup' }
+    fake_bridge.define_singleton_method(:accessory_environment) do |**|
+      {
+        'APP_NAME' => 'chatwithwork',
+        'DATABASE_ADAPTER' => 'postgres',
+        'DATABASE_URL' => 'postgres://chatwithwork@chatwithwork-db:5432/chatwithwork_production',
+        'RESTIC_REPOSITORY' => 's3:https://s3.example.com/chatwithwork-backups',
+        'RESTIC_PASSWORD' => 'configured',
+        'R2_SYNC_SOURCE' => 'kamalbackupr2:production',
+        'R2_SYNC_DESTINATION' => 'kamalbackups3:my-backups/r2'
+      }
+    end
+
+    _, err = capture_io do
+      error = assert_raises(SystemExit) do
+        with_fake_bridge(fake_bridge) { KamalBackup::CLI.start(['-d', 'production', 'validate'], env: {}) }
+      end
+      assert_equal 1, error.status
+    end
+
+    assert_includes err, 'r2 sync requires RCLONE_CONFIG_KAMALBACKUPR2_ACCESS_KEY_ID'
+  end
+
   def test_restore_local_with_destination_uses_remote_defaults_and_explicit_local_targets
     fake_bridge = Object.new
     received = {}

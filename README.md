@@ -41,7 +41,7 @@ Add the gem:
 
 ```rb
 group :development do
-  gem "kamal-backup"
+  gem "kamal-backup", github: "meceo/kamal-backup", branch: "master"
 end
 ```
 
@@ -57,7 +57,7 @@ Add the accessory to `config/deploy.yml`:
 ```yaml
 accessories:
   backup:
-    image: ghcr.io/crmne/kamal-backup:latest
+    image: ghcr.io/meceo/kamal-backup:master
     host: chatwithwork.com
     files:
       - config/kamal-backup.yml:/app/config/kamal-backup.yml:ro

@@ -390,6 +390,173 @@ class AppTest < Minitest::Test
     end
   end
 
+  def test_backup_refuses_to_replace_the_mirror_with_another_r2_bucket
+    { 'R2_SYNC_SOURCE' => 'kamalbackupr2:staging',
+      'RCLONE_CONFIG_KAMALBACKUPR2_ENDPOINT' => 'https://other.r2.cloudflarestorage.com' }.each do |key, value|
+      Dir.mktmpdir do |dir|
+        calls = []
+        rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackupr2:staging' => ['other.png'])
+        r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone)
+          .backup(force: true)
+        calls.clear
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone, key => value)
+
+        error = assert_raises(KamalBackup::ConfigurationError, key) { app.backup(force: true) }
+
+        assert_match(%r{the mirror at my-backups/r2 holds r2 bucket production, so a sync from .+ would replace its files},
+                     error.message)
+        assert_includes error.message, File.join(dir, 'state', 'r2_checked.json')
+        assert_raises(KamalBackup::ConfigurationError, key) { app.validate }
+        assert_empty r2_sync_calls(calls)
+        assert_empty r2_listed_paths(calls)
+        assert File.file?(app.config.last_backup_path)
+
+        File.delete(File.join(dir, 'state', 'r2_checked.json'))
+        app.backup(force: true)
+
+        assert_equal 1, r2_sync_calls(calls).size
+      end
+    end
+  end
+
+  def test_backup_refuses_another_r2_bucket_after_upgrading_from_a_state_file_without_mirrors
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackupr2:staging' => ['other.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      path = File.join(dir, 'state', 'r2_checked.json')
+      File.write(path, JSON.generate(JSON.parse(File.read(path)).except('mirrors')))
+      calls.clear
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                           'R2_SYNC_SOURCE' => 'kamalbackupr2:staging')
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_includes error.message, 'the mirror at my-backups/r2 holds r2 bucket production, so a sync from staging would'
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_keeps_syncing_the_r2_bucket_after_upgrading_from_a_state_file_without_mirrors
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      path = File.join(dir, 'state', 'r2_checked.json')
+      File.write(path, JSON.generate(JSON.parse(File.read(path)).except('mirrors')))
+      calls.clear
+
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+
+      assert_equal([%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2]],
+                   r2_sync_calls(calls).map { |argv| argv.first(4) })
+      assert_equal({ 'my-backups/r2' => { 'source' => 'kamalbackupr2:production', 'endpoint' => nil } },
+                   JSON.parse(File.read(path))['mirrors'])
+    end
+  end
+
+  def test_backup_refuses_another_r2_bucket_in_a_mirror_recorded_before_or_below_the_destination
+    { 'kamalbackups3:my-backups/r2' => 'my-backups/r2 holds r2 bucket production, so a sync from staging would',
+      'kamalbackups3:my-backups/r2/production' =>
+        'my-backups/r2/production holds r2 bucket production, so a sync from staging into my-backups/r2 would' }
+      .each do |production_destination, message|
+      Dir.mktmpdir do |dir|
+        calls = []
+        rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackupr2:staging' => ['other.png'])
+        r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', production_destination, rclone).backup(force: true)
+        r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2-staging', rclone,
+                       'R2_SYNC_SOURCE' => 'kamalbackupr2:staging').backup(force: true)
+        calls.clear
+        app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                             'R2_SYNC_SOURCE' => 'kamalbackupr2:staging')
+
+        error = assert_raises(KamalBackup::ConfigurationError, production_destination) { app.backup(force: true) }
+
+        assert_includes error.message, "the mirror at #{message} replace its files"
+        assert_empty r2_sync_calls(calls)
+      end
+    end
+  end
+
+  def test_backup_refuses_another_r2_bucket_in_a_folder_inside_an_earlier_mirror
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png', 'staging/kept.png'],
+                                         'kamalbackupr2:staging' => ['other.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      calls.clear
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2/staging', rclone,
+                           'R2_SYNC_SOURCE' => 'kamalbackupr2:staging')
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.backup(force: true) }
+
+      assert_includes error.message, 'the mirror at my-backups/r2 holds r2 bucket production, so a sync from staging ' \
+                                     'into my-backups/r2/staging would replace its files'
+      assert_empty r2_sync_calls(calls)
+    end
+  end
+
+  def test_backup_keeps_syncing_an_r2_bucket_into_a_folder_of_a_mirror_that_was_empty
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:staging' => ['other.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      2.times do
+        r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2/staging', rclone,
+                       'R2_SYNC_SOURCE' => 'kamalbackupr2:staging').backup(force: true)
+      end
+
+      assert_equal(2, r2_sync_calls(calls).count { |argv| argv[2] == 'kamalbackupr2:staging' })
+    end
+  end
+
+  def test_backup_syncs_the_r2_bucket_fixed_after_a_typo_left_the_mirror_empty
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                     'R2_SYNC_SOURCE' => 'kamalbackupr2:prodution').backup(force: true)
+      calls.clear
+
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+
+      assert_equal([%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2]],
+                   r2_sync_calls(calls).map { |argv| argv.first(4) })
+    end
+  end
+
+  def test_backup_syncs_the_r2_bucket_fixed_after_a_typo_was_refused_before_any_sync
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_mirror_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackups3:my-backups/r2' => ['image.png'])
+      typo = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                            'R2_SYNC_SOURCE' => 'kamalbackupr2:prodution')
+      error = assert_raises(KamalBackup::ConfigurationError) { typo.backup(force: true) }
+      assert_match(/r2 bucket prodution lists no objects but the mirror/, error.message)
+      calls.clear
+
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+
+      assert_equal([%w[rclone sync kamalbackupr2:production kamalbackups3:my-backups/r2]],
+                   r2_sync_calls(calls).map { |argv| argv.first(4) })
+    end
+  end
+
+  def test_backup_syncs_another_r2_bucket_into_a_new_destination
+    Dir.mktmpdir do |dir|
+      calls = []
+      rclone = fake_tree_rclone(calls, 'kamalbackupr2:production' => ['image.png'], 'kamalbackupr2:staging' => ['other.png'])
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone).backup(force: true)
+      calls.clear
+
+      r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2-staging', rclone,
+                     'R2_SYNC_SOURCE' => 'kamalbackupr2:staging').backup(force: true)
+
+      assert_equal([%w[rclone sync kamalbackupr2:staging kamalbackups3:my-backups/r2-staging]],
+                   r2_sync_calls(calls).map { |argv| argv.first(4) })
+    end
+  end
+
   def test_backup_scans_the_whole_buckets_only_on_the_first_sync
     Dir.mktmpdir do |dir|
       calls = []
@@ -628,6 +795,25 @@ class AppTest < Minitest::Test
                             fake_rclone(calls)).validate
       assert_empty r2_sync_calls(calls)
       refute(calls.any? { |argv| argv.include?('config') && !argv.include?('/config') })
+    end
+  end
+
+  def test_validate_stops_the_r2_checks_at_the_sync_limit
+    Dir.mktmpdir do |dir|
+      calls = []
+      now = 0.0
+      rclone = lambda do |spec|
+        calls << spec.argv
+        now += 2000 if spec.argv.include?('--include')
+        ''
+      end
+      app = r2_overlap_app(dir, 's3:s3.amazonaws.com/my-backups/restic', 'kamalbackups3:my-backups/r2', rclone,
+                           'BACKUP_SCHEDULE_SECONDS' => '3600')
+
+      error = assert_raises(KamalBackup::ConfigurationError) { app.stub(:monotonic_now, -> { now }) { app.validate } }
+
+      assert_equal 'r2 checks ran past their time limit, half the backup schedule; set a longer backup.schedule', error.message
+      assert_equal 1, r2_listed_paths(calls).size
     end
   end
 
@@ -2249,6 +2435,26 @@ class AppTest < Minitest::Test
     lambda do |spec|
       calls << spec.argv
       listings.fetch(spec.argv.last, []).join("\n") if spec.argv[1] == 'lsf' && !spec.argv.include?('--max-depth')
+    end
+  end
+
+  def fake_mirror_rclone(calls, listings)
+    lambda do |spec|
+      calls << spec.argv
+      command, source, destination = spec.argv[1, 3]
+      if command == 'sync'
+        listings.reject! { |remote, _| remote == destination || remote.start_with?("#{destination}/") }
+        listings[destination] = listings.fetch(source, [])
+        nil
+      elsif command == 'lsf' && !spec.argv.include?('--max-depth')
+        remote = spec.argv.last
+        listings.flat_map do |key, names|
+          next names if key == remote
+          next [] unless key.start_with?("#{remote}/")
+
+          names.map { |name| "#{key.delete_prefix("#{remote}/")}/#{name}" }
+        end.join("\n")
+      end
     end
   end
 
